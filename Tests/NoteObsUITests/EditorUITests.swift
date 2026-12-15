@@ -16,14 +16,18 @@ struct ControlMarker: NSViewRepresentable {
     }
 }
 
-/// A separate executable hosts the real views in transparent windows. All input is sent to
-/// this process. No global hot key, production defaults, folder picker or login item is used.
+/// A separate executable hosts the real views. All test input is sent to this process.
+/// No global hot key, production defaults, folder picker or login item is used.
 @main
 @MainActor
 struct EditorUITests {
+    // The hosted macOS desktop is dedicated to this process. On a developer's Mac
+    // keep the windows transparent and leave the foreground application alone.
+    private static let foreground = ProcessInfo.processInfo.environment["NOTEOBS_UI_FOREGROUND"] == "1"
+
     static func main() {
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
+        app.setActivationPolicy(foreground ? .regular : .accessory)
         DispatchQueue.global().asyncAfter(deadline: .now() + 60) {
             print("UI checks exceeded the 60 second deadline")
             exit(1)
@@ -49,14 +53,27 @@ struct EditorUITests {
         }
     }
 
-    private static func host<Content: View>(_ view: Content, width: CGFloat, height: CGFloat) -> NSWindow {
+    private static func present(_ window: NSWindow) async throws {
+        window.makeKeyAndOrderFront(nil)
+        if foreground {
+            // A standalone test executable cannot rely on another app yielding focus.
+            if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+            try await wait("active test application") { NSApp.isActive }
+            try await wait("key test window") { window.isKeyWindow && window.isVisible }
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+    }
+
+    private static func host<Content: View>(_ view: Content, width: CGFloat, height: CGFloat) async throws -> NSWindow {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.alphaValue = 0
+        if !foreground { window.alphaValue = 0 }
         window.contentViewController = NSHostingController(rootView: view)
         window.setContentSize(NSSize(width: width, height: height))
-        window.makeKeyAndOrderFront(nil)
+        window.center()
+        try await present(window)
         return window
     }
 
@@ -74,11 +91,13 @@ struct EditorUITests {
             return nil
         }
         try await wait("button \(id)") {
-            guard let root = window.contentView, let view = marker(in: root) else { return false }
-            return !view.bounds.isEmpty && root.bounds.contains(view.convert(view.bounds, to: root))
+            guard let root = window.contentView, let view = marker(in: root), view.window === window,
+                  !view.isHiddenOrHasHiddenAncestor, !view.bounds.isEmpty else { return false }
+            return root.bounds.contains(view.convert(view.bounds, to: root))
         }
         guard let view = marker(in: window.contentView!) else { throw VerificationFailure("missing button") }
         let point = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        print("  click \(id) at \(point), active=\(NSApp.isActive), key=\(window.isKeyWindow)")
         // AppKit buttons wait for mouseUp inside mouseDown. Queue both before dispatch.
         for type in [NSEvent.EventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
             guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
@@ -124,8 +143,8 @@ struct EditorUITests {
         defer { model.settleRecoveryForTermination(); model.detachFileStore() }
         await model.attachFileStore(store)
         guard let session = model.versionSession else { throw VerificationFailure("failed to attach folder") }
-        let panel = host(ContentView(viewModel: model, settings: settings, windowState: WindowState()),
-                         width: 440, height: 280)
+        let panel = try await host(ContentView(viewModel: model, settings: settings, windowState: WindowState()),
+                                   width: 440, height: 280)
         let shortcuts = NoteShortcutMonitor()
         shortcuts.isNotesWindow = { $0 === panel }
         shortcuts.start(viewModel: model, settings: settings)
@@ -137,7 +156,7 @@ struct EditorUITests {
         // Window transitions finish asynchronously. A real user can type only after the
         // editor regains focus, including when a comparison window has just closed.
         func focusEditor() async throws {
-            panel.makeKeyAndOrderFront(nil)
+            try await present(panel)
             panel.makeFirstResponder(editor)
             try await wait("editor focus") { panel.isVisible && panel.firstResponder === editor }
         }
@@ -148,7 +167,8 @@ struct EditorUITests {
         editor.setSelectedRange(NSRange(location: 4, length: 0))
         try await wait("remembered cursor") { model.editorSelection().location == 4 }
         try await press("note.7", in: panel)
-        try await wait("seventh note") { editor.string == last && model.selectedIndex == 6 }
+        try await wait("seventh note selection") { model.selectedIndex == 6 }
+        try await wait("seventh note text") { editor.string == last }
         await model.flushPendingSaves()
         try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), edited, "outgoing note saved")
         try key(18, "1", in: panel)
@@ -196,8 +216,8 @@ struct EditorUITests {
         try await wait("edited first note") { editor.string == edited }
         func compare(_ expected: Set<String>, button: String) async throws {
             var dismissed = false
-            let window = host(NoteVersionsView(model: model, index: 0, session: session,
-                                               close: { dismissed = true }), width: 620, height: 340)
+            let window = try await host(NoteVersionsView(model: model, index: 0, session: session,
+                                                         close: { dismissed = true }), width: 620, height: 340)
             defer { window.close() }
             try await wait("comparison panes") {
                 let panes = textViews(window.contentView!)
@@ -230,8 +250,8 @@ struct EditorUITests {
         try await NoteExport(texts: [archived, "skip", "", "", "", "", ""], conflicts: [:]).write(to: url)
         let archive = try await NoteArchive.read(from: url)
         var closed = false
-        let review = host(ArchiveReviewView(model: model, archive: archive, session: session,
-                                            close: { closed = true }), width: 820, height: 540)
+        let review = try await host(ArchiveReviewView(model: model, archive: archive, session: session,
+                                                      close: { closed = true }), width: 820, height: 540)
         defer { review.close() }
         try await wait("ZIP preview") {
             Set(textViews(review.contentView!).map(\.string)) == ["external", archived]

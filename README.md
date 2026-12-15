@@ -118,7 +118,7 @@ make icon          # redraw Assets/AppIcon.icns
 
 The regression suite in `NoteObs/Verification.swift` runs in temporary folders via `NoteObs --verify`. The XCTest wrapper is optional. On a Command Line Tools installation `swift test` can report success with zero tests, so use the Make targets above.
 
-The UI suite compiles a separate executable that hosts the real editor and comparison views. It sends events to its own transparent windows and uses in-memory preferences and temporary files. It checks typing, note switching, cursor positions, search, history restoration, conflict resolution, checklist editing and selective ZIP restoration. It does not register a global shortcut.
+The UI suite compiles a separate executable that hosts the real editor and comparison views. It sends events to its own windows and uses in-memory preferences and temporary files. Local runs keep the windows transparent. On the dedicated GitHub Actions desktop, `NOTEOBS_UI_FOREGROUND=1 make verify-ui` shows the windows and waits for AppKit to activate them before sending input. It checks typing, note switching, cursor positions, search, history restoration, conflict resolution, checklist editing and selective ZIP restoration. It does not register a global shortcut.
 
 [GitHub Actions](.github/workflows/macos.yml) runs both suites on pull requests and pushes to `main`. A matching version tag or a manual run also builds downloadable distribution artifacts. Previous builds can be kept separately with `make release-app DIST=dist/1.2`.
 

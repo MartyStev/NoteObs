@@ -26,6 +26,8 @@ jobs:
       - name: Run regression checks
         run: make verify
       - name: Run AppKit tests
+        env:
+          NOTEOBS_UI_FOREGROUND: "1"
         run: make verify-ui
       - name: Build and verify universal packages
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
