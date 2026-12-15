@@ -2,6 +2,17 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match `CFBundleShortVersionString`.
 
+## [1.2] — 2026-12-15
+
+### Added
+- Restore selected notes from a NoteObs ZIP backup. Compare current and incoming texts, choose a conflict copy if available and select nonempty changes in one click.
+- The preview checks the entire selection before editing. Restored notes use the same local history, recovery and conflict handling as other edits.
+- The ZIP reader checks file names, regular file types, sizes, checksums and UTF-8. Both the compressed archive and total expanded contents are limited to 64 MiB.
+- Nine regression checks and a native UI scenario cover ZIP reading, selective restore, damaged archives and concurrent edits.
+
+### Changed
+- The UI tests no longer explicitly bring their transparent windows to the foreground.
+
 ## [1.1] — 2026-12-15
 
 ### Added

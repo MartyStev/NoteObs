@@ -43,6 +43,7 @@ NoteObs has no server, no cloud and no account of its own. Your notes are the fi
 - Each note shows its own save status. A clock marks a pending write. An orange badge indicates a delay, a paused connection, a draft awaiting recovery or a conflict. Hover over the note for details. An unmarked note has no pending write to the selected folder. Cloud upload status is managed separately by the sync client.
 - Right-click the menu bar icon and choose **Экспортировать заметки в ZIP…** to save a snapshot of all seven notes.
 - Font family and size, panel color and opacity, blur style, window size, launch at login.
+- Choose **Восстановить из ZIP…** to compare a NoteObs backup with the current folder and restore selected notes.
 - Right-click the icon for the list of notes, "Open folder in Finder", "Settings…" and "Quit NoteObs".
 
 The interface language is Russian.
@@ -63,11 +64,22 @@ The interface language is Russian.
 
 Only the show/hide shortcut is global. The other shortcuts work inside the NoteObs panel and window.
 
-### ZIP export
+### ZIP backup and restore
 
 The export captures the editor contents when you choose the command, including pending edits and empty slots. The ZIP contains `slot1.md` through `slot7.md`. For each unresolved conflict, the last file version shown by NoteObs is included as `slotN-conflict.md`. Exporting leaves conflicts open. It does not force a save or include other files, settings or local version history.
 
 Export becomes available after the folder loads and any recovery offers have been handled. The archive is unencrypted. Store it somewhere suitable for the contents of your notes.
+
+To restore a backup from NoteObs 1.1 or later, open the destination folder in NoteObs, right-click the menu bar icon and choose **Восстановить из ZIP…**.
+
+1. Check the destination in the window title bar. Click a note to compare both texts. Nothing is selected initially.
+2. If the archive contains a conflict copy, choose **Из редактора** for the draft or **Из папки** for the file version. Switching versions clears that note's selection.
+3. Check individual notes or use **Выбрать непустые** to select changed, available notes with nonempty incoming text. Selecting an empty version individually clears the current note.
+4. Click **Восстановить**. If a selected note changed during review, deselect it and review it again. A folder change closes the preview.
+
+NoteObs checks the whole selection before updating the editor. Each note then saves independently with the usual history, retry and conflict safeguards. A pending write or conflict in one note leaves other notes available to restore.
+
+The reader accepts NoteObs ZIPs containing the seven Markdown files and optional conflict copies at the archive root. The ZIP file and the combined uncompressed contents must each fit within 64 MiB. Export has no such limit. Larger backups can be opened manually with a ZIP utility. The app reads validated entries in memory, without extracting files into the selected folder.
 
 ## How notes are stored, and why they don't get lost
 
@@ -106,9 +118,9 @@ make icon          # redraw Assets/AppIcon.icns
 
 The regression suite in `NoteObs/Verification.swift` runs in temporary folders via `NoteObs --verify`. The XCTest wrapper is optional. On a Command Line Tools installation `swift test` can report success with zero tests, so use the Make targets above.
 
-The UI suite compiles a separate executable that hosts the real editor and comparison views. It sends events to its own transparent windows and uses in-memory preferences and temporary files. It checks typing, note switching, cursor positions, search, history restoration, conflict resolution and checklist editing. It does not register a global shortcut.
+The UI suite compiles a separate executable that hosts the real editor and comparison views. It sends events to its own transparent windows and uses in-memory preferences and temporary files. It checks typing, note switching, cursor positions, search, history restoration, conflict resolution, checklist editing and selective ZIP restoration. It does not register a global shortcut.
 
-[GitHub Actions](.github/workflows/macos.yml) runs both suites on pull requests and pushes to `main`. A matching version tag or a manual run also builds downloadable distribution artifacts. Previous builds can be kept separately with `make release-app DIST=dist/1.1`.
+[GitHub Actions](.github/workflows/macos.yml) runs both suites on pull requests and pushes to `main`. A matching version tag or a manual run also builds downloadable distribution artifacts. Previous builds can be kept separately with `make release-app DIST=dist/1.2`.
 
 ## Project layout
 
@@ -118,7 +130,8 @@ The UI suite compiles a separate executable that hosts the real editor and compa
 | `FolderSession.swift` | Background folder checks, read ordering, timeouts and late answers |
 | `SaveCoordinator.swift` | Per-note delayed writes, retries, stall indicators and flushing before exit |
 | `NotesFileStore.swift` | Reading and writing `slotN.md`, the per-folder write queue, protection for unreadable files |
-| `NoteExport.swift` | ZIP export of the current notes and known conflict copies |
+| `NoteExport.swift`, `NoteArchive.swift` | ZIP creation, validation and bounded reads of notes and conflict copies |
+| `ArchiveReviewView.swift` | Side-by-side comparison and selective restore |
 | `NoteHistory.swift`, `NoteVersionsView.swift` | Bounded local version history, comparison and conflict choices |
 | `RecoveryStore.swift` | Backups of unconfirmed text, and carrying them over from earlier builds |
 | `NotesExternalChangeMonitor.swift` | Watching the files for outside changes |

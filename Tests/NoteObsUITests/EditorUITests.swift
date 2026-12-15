@@ -126,7 +126,6 @@ struct EditorUITests {
         guard let session = model.versionSession else { throw VerificationFailure("failed to attach folder") }
         let panel = host(ContentView(viewModel: model, settings: settings, windowState: WindowState()),
                          width: 440, height: 280)
-        NSApp.bringToFront()
         let shortcuts = NoteShortcutMonitor()
         shortcuts.isNotesWindow = { $0 === panel }
         shortcuts.start(viewModel: model, settings: settings)
@@ -225,5 +224,25 @@ struct EditorUITests {
         let versions = try await model.versions(index: 0, session: session)
         try vexpectEqual(versions.first?.text, "local", "draft still recoverable")
         print("  ok    conflict choice updates editor and preserves draft")
+
+        let url = root.appendingPathComponent("Выбор.zip")
+        let archived = "Из архива 📚"
+        try await NoteExport(texts: [archived, "skip", "", "", "", "", ""], conflicts: [:]).write(to: url)
+        let archive = try await NoteArchive.read(from: url)
+        var closed = false
+        let review = host(ArchiveReviewView(model: model, archive: archive, session: session,
+                                            close: { closed = true }), width: 820, height: 540)
+        defer { review.close() }
+        try await wait("ZIP preview") {
+            Set(textViews(review.contentView!).map(\.string)) == ["external", archived]
+        }
+        try vexpectEqual(editor.string, "external", "preview does not change the editor")
+        try await press("archive.select.1", in: review)
+        try await press("archive.restore", in: review)
+        try await wait("selective ZIP restore") { closed && editor.string == archived }
+        await model.flushPendingSaves()
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), archived, "selected note saved")
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 6)), last, "unselected note kept")
+        print("  ok    ZIP preview and selective restore")
     }
 }

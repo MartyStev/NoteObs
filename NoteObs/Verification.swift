@@ -122,6 +122,15 @@ public enum NotesVerificationSuite {
             VerificationCase(name: "list markers, indentation and line endings continue on Return") { try testListContinuation() },
             VerificationCase(name: "empty markers exit while plain text and selections use standard editing") { try testListExitAndPlainText() },
             VerificationCase(name: "save indicators track each retry independently") { try await testSaveStatesBySlot() },
+            VerificationCase(name: "ZIP import reads Unicode, compressed notes and both conflict variants") { try await testReadExportedArchive() },
+            VerificationCase(name: "ZIP import rejects extra, missing and malformed files") { try await testArchiveMembership() },
+            VerificationCase(name: "ZIP import checks CRC and UTF-8 before preview") { try await testArchiveIntegrity() },
+            VerificationCase(name: "ZIP import rejects linked notes") { try await testArchiveRejectsLinks() },
+            VerificationCase(name: "ZIP import bounds the combined expanded note size") { try await testExpandedArchiveLimit() },
+            VerificationCase(name: "ZIP import bounds the input size") { try await testArchiveSizeLimit() },
+            VerificationCase(name: "selective restore archives replaced text and permits explicit clearing") { try await testSelectiveRestore() },
+            VerificationCase(name: "a stale selection blocks the whole editor update") { try await testStaleRestoreSelection() },
+            VerificationCase(name: "an external edit during ZIP restore becomes a conflict") { try await testRestoreExternalChange() },
             VerificationCase(name: "ZIP export freezes pending edits and only includes the seven notes") { try await testExportSnapshot() },
             VerificationCase(name: "ZIP export keeps both sides of an unresolved conflict") { try await testExportConflict() },
             VerificationCase(name: "export protects Markdown files and waits for recovery choices") { try await testExportGuard() },
@@ -284,6 +293,165 @@ public enum NotesVerificationSuite {
         try vexpectEqual(ditto.terminationStatus, 0, "valid ZIP file")
         let urls = try FileManager.default.contentsOfDirectory(at: output, includingPropertiesForKeys: nil)
         return try Dictionary(uniqueKeysWithValues: urls.map { ($0.lastPathComponent, try VerificationWorkspace.read($0)) })
+    }
+
+    static func testReadExportedArchive() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("Мой архив.zip")
+        let texts = ["", "строка\r\n", "📍", "four", "", "six", String(repeating: "блок\n", count: 40_000)]
+        let conflicts = [1: NoteConflict(disk: ""), 6: NoteConflict(disk: "из папки")]
+        try await NoteExport(texts: texts, conflicts: conflicts).write(to: url)
+        let archive = try await NoteArchive.read(from: url)
+        try vexpectEqual(archive.entries.map(\.text), texts, "preserved slots and UTF-8")
+        try vexpectEqual(archive.entries.map(\.id), Array(0..<7), "ordered by slot")
+        try vexpectEqual(archive.entries[1].conflict, "", "empty conflict retained")
+        try vexpectEqual(archive.entries[6].conflict, "из папки", "file version retained")
+        try vexpect(archive.entries[0].conflict == nil, "no invented conflicts")
+    }
+
+    private static func expectInvalidArchive(_ url: URL, _ reason: String) async throws {
+        do {
+            _ = try await NoteArchive.read(from: url)
+            throw VerificationFailure("accepted \(reason)")
+        } catch NoteArchive.ReadError.invalid {}
+    }
+
+    static func testArchiveMembership() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("notes.zip")
+        for count in [6, 8] {
+            try await NoteExport(texts: Array(repeating: "", count: count), conflicts: [:]).write(to: url)
+            try await expectInvalidArchive(url, "archive with \(count) notes")
+        }
+        try Data("not a ZIP".utf8).write(to: url)
+        try await expectInvalidArchive(url, "non-archive")
+    }
+
+    /// Build a fixture independently of the exporter, including raw bytes and symbolic links.
+    private static func fixture(in root: URL, compressed: Bool = false) throws -> URL {
+        let zip = Process()
+        zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        zip.environment = [:]
+        zip.currentDirectoryURL = root
+        zip.arguments = ["-q", compressed ? "-1" : "-0", "-y", "-X", "fixture.zip"] + (1...7).map { "slot\($0).md" }
+        try zip.run()
+        zip.waitUntilExit()
+        try vexpectEqual(zip.terminationStatus, 0, "test ZIP created")
+        return root.appendingPathComponent("fixture.zip")
+    }
+
+    static func testArchiveIntegrity() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotesFileStore(url: root)
+        store.ensureSlotFiles(count: 7)
+        try store.saveSynchronously(text: "original text", index: 0)
+        let url = try fixture(in: root)
+        var data = try Data(contentsOf: url)
+        guard let range = data.range(of: Data("original text".utf8)) else { throw VerificationFailure("missing payload") }
+        data[range.lowerBound] = 65
+        try data.write(to: url)
+        try await expectInvalidArchive(url, "incorrect checksum")
+        try FileManager.default.removeItem(at: url)
+        try Data([0xff, 0xfe, 0xff]).write(to: store.fileURL(for: 3))
+        do {
+            _ = try await NoteArchive.read(from: fixture(in: root))
+            throw VerificationFailure("invalid UTF-8 accepted")
+        } catch NoteArchive.ReadError.unreadableText(let name) {
+            try vexpectEqual(name, "slot4.md", "bad note identified")
+        }
+    }
+
+    static func testArchiveRejectsLinks() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotesFileStore(url: root)
+        try FileManager.default.createSymbolicLink(at: store.fileURL(for: 2), withDestinationURL: store.fileURL(for: 0))
+        store.ensureSlotFiles(count: 7)
+        try await expectInvalidArchive(fixture(in: root), "symbolic link")
+    }
+
+    static func testArchiveSizeLimit() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("large.zip")
+        try Data().write(to: url)
+        let file = try FileHandle(forWritingTo: url)
+        try file.truncate(atOffset: 64 * 1024 * 1024 + 1)
+        try file.close()
+        do {
+            _ = try await NoteArchive.read(from: url)
+            throw VerificationFailure("oversize archive accepted")
+        } catch NoteArchive.ReadError.tooLarge {}
+    }
+
+    static func testExpandedArchiveLimit() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotesFileStore(url: root)
+        store.ensureSlotFiles(count: 7)
+        // Sparse input keeps this fixture small on disk. Neither file alone reaches the limit.
+        for index in 0...1 {
+            let file = try FileHandle(forWritingTo: store.fileURL(for: index))
+            try file.truncate(atOffset: 33 * 1024 * 1024)
+            try file.close()
+        }
+        let archive = try fixture(in: root, compressed: true)
+        let size = try archive.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        try vexpect((size ?? Int.max) < 1024 * 1024, "compressed fixture is small")
+        do {
+            _ = try await NoteArchive.read(from: archive)
+            throw VerificationFailure("aggregate expansion limit ignored")
+        } catch NoteArchive.ReadError.tooLarge {}
+    }
+
+    static func testSelectiveRestore() async throws {
+        try await withVersions { model, store, recovery, session in
+            let original = model.slots[0].text
+            try vexpect(!model.restore([:], session: session), "no implicit restore")
+            try vexpect(!model.restore([0: .init(original: original, text: original)], session: session), "identical text skipped")
+            try vexpect(model.restore([0: .init(original: original, text: ""),
+                                       6: .init(original: "", text: "новая 📚")], session: session), "two notes queued")
+            await model.flushPendingSaves()
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "", "explicit clear")
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 6)), "новая 📚", "seventh note restored")
+            let history = try await model.versions(index: 0, session: session)
+            try vexpectEqual(history.first?.text, original, "previous text in history")
+            try vexpect(recovery.drafts().isEmpty, "no drafts after confirmation")
+        }
+    }
+
+    static func testStaleRestoreSelection() async throws {
+        try await withVersions { model, store, _, session in
+            let choices: [Int: NotesViewModel.Replacement] = [
+                0: .init(original: model.slots[0].text, text: "first"), 1: .init(original: "", text: "second")
+            ]
+            model.select(index: 1)
+            model.updateText("new local edit")
+            try vexpect(!model.restore(choices, session: session), "pending edit protected")
+            await model.flushPendingSaves()
+            try vexpect(!model.restore(choices, session: session), "outdated preview blocked")
+            try vexpectEqual(model.slots[0].text, "original 🗒️", "no partial editor replacement")
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 1)), "new local edit", "typing survived")
+            await model.attachFileStore(store)
+            try vexpect(!model.restore([2: .init(original: "", text: "wrong session")], session: session), "stale session blocked")
+        }
+    }
+
+    static func testRestoreExternalChange() async throws {
+        try await withVersions { model, store, recovery, session in
+            let original = model.slots[0].text
+            try store.saveSynchronously(text: "external change", index: 0)
+            try vexpect(model.restore([0: .init(original: original, text: "from ZIP")], session: session), "restore scheduled")
+            await model.flushPendingSaves()
+            try vexpectEqual(model.conflicts[0]?.disk, "external change", "unexpected change shown")
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "external change", "file preserved")
+            try vexpectEqual(recovery.contents(ofSlotAt: 0), "from ZIP", "restored draft preserved")
+            try vexpect(!model.restore([0: .init(original: "from ZIP", text: "again")], session: session),
+                        "existing conflict protected")
+        }
     }
 
     static func testExportSnapshot() async throws {

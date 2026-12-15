@@ -26,6 +26,8 @@
 		B10000000000000000000006 /* Verification.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000006 /* Verification.swift */; };
 		B10000000000000000000007 /* Checklist.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000007 /* Checklist.swift */; };
 		B1000000000000000000000F /* NoteExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000000000000000000000F /* NoteExport.swift */; };
+		B10000000000000000000010 /* NoteArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000010 /* NoteArchive.swift */; };
+		B10000000000000000000011 /* ArchiveReviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000011 /* ArchiveReviewView.swift */; };
 		B1000000000000000000000D /* NoteHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000000000000000000000D /* NoteHistory.swift */; };
 		B1000000000000000000000E /* NoteVersionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000000000000000000000E /* NoteVersionsView.swift */; };
 		B1000000000000000000000C /* NoteNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000000000000000000000C /* NoteNavigation.swift */; };
@@ -57,6 +59,8 @@
 		B20000000000000000000006 /* Verification.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Verification.swift; sourceTree = "<group>"; };
 		B20000000000000000000007 /* Checklist.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Checklist.swift; sourceTree = "<group>"; };
 		B2000000000000000000000F /* NoteExport.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NoteExport.swift; sourceTree = "<group>"; };
+		B20000000000000000000010 /* NoteArchive.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NoteArchive.swift; sourceTree = "<group>"; };
+		B20000000000000000000011 /* ArchiveReviewView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ArchiveReviewView.swift; sourceTree = "<group>"; };
 		B2000000000000000000000D /* NoteHistory.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NoteHistory.swift; sourceTree = "<group>"; };
 		B2000000000000000000000E /* NoteVersionsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NoteVersionsView.swift; sourceTree = "<group>"; };
 		B2000000000000000000000C /* NoteNavigation.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NoteNavigation.swift; sourceTree = "<group>"; };
@@ -121,6 +125,8 @@
 				77126D84BE2A15D6C6250CC9 /* Views.swift */,
 				B20000000000000000000007 /* Checklist.swift */,
 				B2000000000000000000000F /* NoteExport.swift */,
+				B20000000000000000000010 /* NoteArchive.swift */,
+				B20000000000000000000011 /* ArchiveReviewView.swift */,
 				B2000000000000000000000D /* NoteHistory.swift */,
 				B2000000000000000000000E /* NoteVersionsView.swift */,
 				B2000000000000000000000C /* NoteNavigation.swift */,
@@ -216,6 +222,8 @@
 				E01360F890437A1BA8B5F236 /* Views.swift in Sources */,
 				B10000000000000000000007 /* Checklist.swift in Sources */,
 				B1000000000000000000000F /* NoteExport.swift in Sources */,
+				B10000000000000000000010 /* NoteArchive.swift in Sources */,
+				B10000000000000000000011 /* ArchiveReviewView.swift in Sources */,
 				B1000000000000000000000D /* NoteHistory.swift in Sources */,
 				B1000000000000000000000E /* NoteVersionsView.swift in Sources */,
 				B1000000000000000000000C /* NoteNavigation.swift in Sources */,
@@ -258,7 +266,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = NoteObs/Info.plist;
@@ -267,7 +275,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.martystev.noteobs;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -279,7 +287,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = NoteObs/Info.plist;
@@ -288,7 +296,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.martystev.noteobs;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;

@@ -144,7 +144,7 @@ struct NoteVersionsView: View {
 }
 
 /// Keep long notes selectable, with independent scroll positions and no Markdown rendering.
-private struct VersionText: NSViewRepresentable {
+struct VersionText: NSViewRepresentable {
     let text: String
 
     func makeNSView(context: Context) -> NSScrollView {

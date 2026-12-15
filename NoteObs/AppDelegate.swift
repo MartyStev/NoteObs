@@ -267,6 +267,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var settingsWindowController: NSWindowController?
     private var cancellables = Set<AnyCancellable>()
     private var isExporting = false
+    private var readingArchive = false
+    private var archiveWindow: NSWindow?
     private var isResizingFromWindow = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -411,6 +413,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         exportItem.isEnabled = !isExporting && container.viewModel.exportSnapshot != nil
         menu.addItem(exportItem)
 
+        let restoreItem = NSMenuItem(title: readingArchive ? "Читаем архив…" : "Восстановить из ZIP…",
+                                     action: #selector(openArchive), keyEquivalent: "")
+        restoreItem.target = self
+        restoreItem.isEnabled = !readingArchive && container.viewModel.versionSession != nil
+        menu.addItem(restoreItem)
+
         let settingsItem = NSMenuItem(title: "Настройки…", action: #selector(showSettingsWindow), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -459,6 +467,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } catch {
                 let alert = NSAlert(error: error)
                 alert.messageText = "Не удалось экспортировать заметки"
+                alert.runModal()
+            }
+        }
+    }
+
+    @objc private func openArchive() {
+        let model = container.viewModel
+        guard !readingArchive, let session = model.versionSession else { return }
+        let picker = NSOpenPanel()
+        picker.allowedContentTypes = [.zip]
+        picker.canChooseDirectories = false
+        picker.allowsMultipleSelection = false
+        picker.prompt = "Сравнить"
+        picker.message = "Выберите архив NoteObs. Перед восстановлением можно сравнить и выбрать заметки."
+        NSApp.bringToFront()
+        guard picker.runModal() == .OK, let url = picker.url else { return }
+        readingArchive = true
+        Task {
+            defer { readingArchive = false }
+            do {
+                let archive = try await NoteArchive.read(from: url)
+                guard model.versionSession == session else { return }
+                archiveWindow?.close()
+                let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 930, height: 570),
+                                     styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+                panel.isReleasedWhenClosed = false
+                panel.title = url.lastPathComponent + " — NoteObs"
+                panel.subtitle = "Папка назначения — " + container.settings.notesFolderPath
+                panel.contentViewController = NSHostingController(rootView: ArchiveReviewView(
+                    model: model, archive: archive, session: session, close: { [weak panel] in panel?.close() }
+                ))
+                panel.delegate = self
+                panel.level = container.windowState.isPinned ? .statusBar : .normal
+                panel.setContentSize(NSSize(width: 930, height: 570))
+                panel.center()
+                archiveWindow = panel
+                NSApp.bringToFront()
+                panel.makeKeyAndOrderFront(nil)
+            } catch {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Не удалось открыть архив"
+                alert.informativeText = error.localizedDescription
                 alert.runModal()
             }
         }
@@ -647,6 +698,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        if let archiveWindow, notification.object as? NSWindow === archiveWindow {
+            self.archiveWindow = nil
+            return
+        }
         if let versionsWindow, notification.object as? NSWindow === versionsWindow {
             self.versionsWindow = nil
             return

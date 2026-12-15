@@ -259,13 +259,36 @@ final class NotesViewModel: ObservableObject {
             && offeredFiles[index] == nil
     }
 
+    struct Replacement {
+        let original: String
+        let text: String
+    }
+
+    /// Check the entire selection on the main actor before changing any editor. Folder writes
+    /// still run separately, each with its usual history, recovery and last-moment disk check.
+    func canRestore(_ choices: [Int: Replacement], session: UUID) -> Bool {
+        !choices.isEmpty && choices.allSatisfy { index, choice in
+            canRestore(index: index, session: session)
+                && slots[index].text.utf8.elementsEqual(choice.original.utf8)
+                && !choice.original.utf8.elementsEqual(choice.text.utf8)
+        }
+    }
+
+    @discardableResult
+    func restore(_ choices: [Int: Replacement], session: UUID) -> Bool {
+        guard canRestore(choices, session: session) else { return false }
+        for (index, choice) in choices {
+            slots[index].text = choice.text
+            scheduleSave(text: choice.text, index: index, immediately: true)
+        }
+        if let search { updateSearch(search.query) }
+        return true
+    }
+
     @discardableResult
     func restore(_ version: NoteVersion, index: Int, session: UUID) -> Bool {
-        guard canRestore(index: index, session: session) else { return false }
-        slots[index].text = version.text
-        if let search { updateSearch(search.query) }
-        scheduleSave(text: version.text, index: index, immediately: true)
-        return true
+        guard slots.indices.contains(index) else { return false }
+        return restore([index: Replacement(original: slots[index].text, text: version.text)], session: session)
     }
 
     /// The choice only authorizes replacing the exact file shown in the comparison.

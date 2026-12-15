@@ -6,12 +6,16 @@ struct NoteExport: Sendable {
     private let files: [String: String]
     let hasConflicts: Bool
 
+    static func name(_ index: Int, conflict: Bool = false) -> String {
+        "slot\(index + 1)" + (conflict ? "-conflict.md" : ".md")
+    }
+
     init(texts: [String], conflicts: [Int: NoteConflict]) {
         var entries: [String: String] = [:]
         for (index, text) in texts.enumerated() {
-            entries["slot\(index + 1).md"] = text
+            entries[Self.name(index)] = text
             if let conflict = conflicts[index] {
-                entries["slot\(index + 1)-conflict.md"] = conflict.disk
+                entries[Self.name(index, conflict: true)] = conflict.disk
             }
         }
         files = entries
