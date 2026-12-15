@@ -117,23 +117,32 @@ final class FolderSession {
         onLateAnswer: (@Sendable () -> Void)? = nil,
         _ read: @escaping @Sendable () -> T
     ) async -> T? {
-        let result = ReadResult<T>()
+        let clock = ContinuousClock()
+        let deadline = clock.now + .nanoseconds(deadlineNanoseconds)
+        let interval = Duration.nanoseconds(pollingIntervalNanoseconds)
+        let result = ReadResult<(value: T, finished: ContinuousClock.Instant)>()
         ioQueue.async {
-            if result.set(read()) {
+            let value = read()
+            if result.set((value, clock.now)) {
                 onLateAnswer?()
             }
         }
-        var waited: UInt64 = 0
-        while waited < deadlineNanoseconds {
-            if let value = result.value { return value }
+        // A busy main actor can resume much later than the requested sleep.
+        // Bound each poll by the actual deadline and judge the worker's finish time.
+        while result.value == nil, clock.now < deadline {
             do {
-                try await Task.sleep(nanoseconds: pollingIntervalNanoseconds)
+                try await clock.sleep(until: min(deadline, clock.now + interval))
             } catch {
                 break   // The caller is gone; stop waiting rather than spin through the deadline.
             }
-            waited += pollingIntervalNanoseconds
         }
-        return result.abandon()
+        guard let answer = result.abandon() else { return nil }
+        guard answer.finished <= deadline else {
+            // The worker published its result before we could mark the wait abandoned.
+            onLateAnswer?()
+            return nil
+        }
+        return answer.value
     }
 }
 

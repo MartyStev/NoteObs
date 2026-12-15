@@ -13,6 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 ### Changed
 - The UI tests no longer explicitly bring their transparent windows to the foreground.
 
+### Fixed
+- Folder reads use a monotonic deadline. A delayed timer can no longer make an overdue snapshot appear current.
+
 ## [1.1] — 2026-12-15
 
 ### Added

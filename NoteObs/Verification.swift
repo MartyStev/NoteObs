@@ -166,6 +166,7 @@ public enum NotesVerificationSuite {
             VerificationCase(name: "declining a recovery keeps the folder copy") { try await testDecliningRecoveryKeepsTheFolderCopy() },
             VerificationCase(name: "one folder's unwritten text is not offered for another") { try await testRecoveryIsScopedToItsFolder() },
             VerificationCase(name: "a read that outlasts its deadline is abandoned") { try await testAReadThatOutlastsItsDeadlineIsAbandoned() },
+            VerificationCase(name: "a long polling interval cannot extend a folder read deadline") { try await testDeadlineBeforeFirstPoll() },
             VerificationCase(name: "typing with no reachable folder still lands in the mirror") { try await testTypingWithoutAReachableFolderStillLandsInTheMirror() },
             VerificationCase(name: "a watch stops even while its folder is still opening") { try await testMonitorStopsWhileASilentFolderIsBeingOpened() },
             VerificationCase(name: "the same folder under two spellings keeps one mirror") { try await testMirrorFollowsTheFolderNotItsSpelling() },
@@ -1217,6 +1218,24 @@ public enum NotesVerificationSuite {
         try vexpectEqual(other.slots[0].text, "", "the new folder starts empty")
     }
 
+    static func testDeadlineBeforeFirstPoll() async throws {
+        let late = ReadResult<Bool>()
+        let answer = await FolderSession.readWithinDeadline(
+            deadlineNanoseconds: 40_000_000,
+            pollingIntervalNanoseconds: 1_000_000_000,
+            onLateAnswer: { late.set(true) }
+        ) {
+            Thread.sleep(forTimeInterval: 0.12)
+            return "late"
+        }
+        try vexpect(answer == nil, "a late answer must not become the folder snapshot")
+        let limit = ContinuousClock.now + .seconds(3)
+        while late.value == nil && ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try vexpect(late.value == true, "the late answer still signals that the folder is accessible")
+    }
+
     /// A folder macOS is still asking about answers nothing at all: the read sits in the kernel for
     /// the life of the process. This is the waiting rule the app uses on such a folder — it gives up
     /// on the read, keeps working, and never picks the abandoned answer back up.
@@ -2198,8 +2217,11 @@ public enum NotesVerificationSuite {
         )
 
         try FileManager.default.removeItem(at: firstSlot)
-        let deadline = Date().addingTimeInterval(8)
-        while (try? VerificationWorkspace.read(firstSlot)) != "first note, waiting for its retry", Date() < deadline {
+        // The atomic file replacement precedes the main actor's save confirmation.
+        let deadline = ContinuousClock.now + .seconds(8)
+        while ContinuousClock.now < deadline {
+            if !viewModel.isSaveFailing,
+               (try? VerificationWorkspace.read(firstSlot)) == "first note, waiting for its retry" { break }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         try vexpectEqual(
