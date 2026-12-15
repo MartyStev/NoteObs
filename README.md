@@ -39,6 +39,9 @@ NoteObs has no server, no cloud and no account of its own. Your notes are the fi
 - Click the clock beside search to compare the current note with a previous version. Pick a timestamp and click **Восстановить** to restore it. The replaced text goes into history too.
 - When unsaved edits conflict with the file, click **Сравнить** to review both texts side by side. Keep your draft, keep the file or decide later. You can copy text between the preview and the editor to combine edits manually.
 - Markdown text with clickable links (`https://`, `mailto:`, `obsidian://`) and checkboxes (`- [ ]` / `- [x]`).
+- Press Return at the end of a Markdown list item to continue it. Bullets keep their indentation, numbered lists count up and completed tasks start a new unchecked item. Press Return on an empty item to remove its marker, or Shift-Return to insert a regular line break.
+- Each note shows its own save status. A clock marks a pending write. An orange badge indicates a delay, a paused connection, a draft awaiting recovery or a conflict. Hover over the note for details. An unmarked note has no pending write to the selected folder. Cloud upload status is managed separately by the sync client.
+- Right-click the menu bar icon and choose **Экспортировать заметки в ZIP…** to save a snapshot of all seven notes.
 - Font family and size, panel color and opacity, blur style, window size, launch at login.
 - Right-click the icon for the list of notes, "Open folder in Finder", "Settings…" and "Quit NoteObs".
 
@@ -54,10 +57,17 @@ The interface language is Russian.
 | `Esc` | Close search and return to the editor at the match |
 | `⌘1` … `⌘7` | Jump to note 1–7 |
 | `⌘⌥←` / `⌘⌥→` | Previous / next note |
+| `Return` | Continue a Markdown list at the end of the line, or exit an empty item |
 | `⌘⇧C` | Toggle the checkbox on the current line (works on any keyboard layout) |
 | `⌘←` / `⌘→` | Start / end of line, as in any editor |
 
 Only the show/hide shortcut is global. The other shortcuts work inside the NoteObs panel and window.
+
+### ZIP export
+
+The export captures the editor contents when you choose the command, including pending edits and empty slots. The ZIP contains `slot1.md` through `slot7.md`. For each unresolved conflict, the last file version shown by NoteObs is included as `slotN-conflict.md`. Exporting leaves conflicts open. It does not force a save or include other files, settings or local version history.
+
+Export becomes available after the folder loads and any recovery offers have been handled. The archive is unencrypted. Store it somewhere suitable for the contents of your notes.
 
 ## How notes are stored, and why they don't get lost
 
@@ -96,9 +106,9 @@ make icon          # redraw Assets/AppIcon.icns
 
 The regression suite in `NoteObs/Verification.swift` runs in temporary folders via `NoteObs --verify`. The XCTest wrapper is optional. On a Command Line Tools installation `swift test` can report success with zero tests, so use the Make targets above.
 
-The UI suite compiles a separate executable that hosts the real editor and comparison views. It sends events to its own transparent windows and uses in-memory preferences and temporary files. It checks typing, note switching, cursor positions, search, history restoration and conflict resolution. It does not register a global shortcut.
+The UI suite compiles a separate executable that hosts the real editor and comparison views. It sends events to its own transparent windows and uses in-memory preferences and temporary files. It checks typing, note switching, cursor positions, search, history restoration, conflict resolution and checklist editing. It does not register a global shortcut.
 
-[GitHub Actions](.github/workflows/macos.yml) runs both suites on pull requests and pushes to `main`. A matching version tag or a manual run also builds downloadable distribution artifacts. Previous builds can be kept separately with `make release-app DIST=dist/1.0`.
+[GitHub Actions](.github/workflows/macos.yml) runs both suites on pull requests and pushes to `main`. A matching version tag or a manual run also builds downloadable distribution artifacts. Previous builds can be kept separately with `make release-app DIST=dist/1.1`.
 
 ## Project layout
 
@@ -108,13 +118,14 @@ The UI suite compiles a separate executable that hosts the real editor and compa
 | `FolderSession.swift` | Background folder checks, read ordering, timeouts and late answers |
 | `SaveCoordinator.swift` | Per-note delayed writes, retries, stall indicators and flushing before exit |
 | `NotesFileStore.swift` | Reading and writing `slotN.md`, the per-folder write queue, protection for unreadable files |
+| `NoteExport.swift` | ZIP export of the current notes and known conflict copies |
 | `NoteHistory.swift`, `NoteVersionsView.swift` | Bounded local version history, comparison and conflict choices |
 | `RecoveryStore.swift` | Backups of unconfirmed text, and carrying them over from earlier builds |
 | `NotesExternalChangeMonitor.swift` | Watching the files for outside changes |
 | `NotesFolderAccess.swift` | Folder bookmarks and access, one identity for a folder reached by different paths |
 | `AppDelegate.swift` | Menu bar icon, panel and window, dialogs about the folder's state |
 | `AppSettings.swift`, `SettingsMigration.swift` | Settings, and carrying them over from earlier bundle identifiers |
-| `Views.swift`, `MarkdownStyling.swift`, `Checklist.swift` | UI, link styling, checkboxes |
+| `Views.swift`, `MarkdownStyling.swift`, `Checklist.swift` | UI, link styling, checkboxes and Markdown lists |
 | `NoteShortcuts.swift` | Keyboard shortcuts |
 | `GlobalShortcut.swift` | System-wide hot key registration and cleanup |
 | `NoteNavigation.swift` | Background search and per-folder cursor positions |

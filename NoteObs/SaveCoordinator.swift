@@ -12,7 +12,7 @@ final class SaveCoordinator {
     var onArchiveFailure: ((Int) -> Void)?
     var onConflict: ((Int, NoteConflict) -> Void)?
     var onConfirmed: ((Int, String) -> Void)?
-    var onFailureState: ((Bool) -> Void)?
+    var onFailureState: ((Set<Int>) -> Void)?
     var onFolderError: ((Int, NotesFileStoreError) -> Void)?
 
     private struct Pending {
@@ -33,7 +33,7 @@ final class SaveCoordinator {
     private var pending: [Int: Pending] = [:]
     private var failing: Set<Int> = [] {
         didSet {
-            if oldValue.isEmpty != failing.isEmpty { onFailureState?(!failing.isEmpty) }
+            if oldValue != failing { onFailureState?(failing) }
         }
     }
 

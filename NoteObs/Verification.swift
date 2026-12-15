@@ -119,6 +119,12 @@ public enum NotesVerificationSuite {
     /// Building the list needs no main-actor state; only the scenario bodies do.
     nonisolated public static var cases: [VerificationCase] {
         [
+            VerificationCase(name: "list markers, indentation and line endings continue on Return") { try testListContinuation() },
+            VerificationCase(name: "empty markers exit while plain text and selections use standard editing") { try testListExitAndPlainText() },
+            VerificationCase(name: "save indicators track each retry independently") { try await testSaveStatesBySlot() },
+            VerificationCase(name: "ZIP export freezes pending edits and only includes the seven notes") { try await testExportSnapshot() },
+            VerificationCase(name: "ZIP export keeps both sides of an unresolved conflict") { try await testExportConflict() },
+            VerificationCase(name: "export protects Markdown files and waits for recovery choices") { try await testExportGuard() },
             VerificationCase(name: "isolated editor preferences survive a restart") { try testEditorPreferences() },
             VerificationCase(name: "typing persists the selected slot") { try await testUpdateTextPersistsSelectedSlot() },
             VerificationCase(name: "sequential updates keep the newest value") { try await testSequentialUpdatesKeepNewestValue() },
@@ -208,6 +214,134 @@ public enum NotesVerificationSuite {
     }
 
     // MARK: - Scenarios
+
+    static func testListContinuation() throws {
+        for (line, next) in [
+            ("- one", "- "), ("  * два", "  * "), ("\t+ 🐈", "\t+ "),
+            ("- [x] done", "- [ ] "), ("  - [X] done", "  - [ ] "),
+            ("+ [ ] todo", "+ [ ] "), ("009. item", "010. "), ("\t9) item", "\t10) ")
+        ] {
+            let at = NSRange(location: line.utf16.count, length: 0)
+            try vexpectEqual(MarkdownList.edit(in: line as NSString, selection: at),
+                             MarkdownList.Edit(range: at, text: "\n" + next), "continue \(line)")
+        }
+        let text = "😀\r\n- one\r\n- two" as NSString
+        for position in [text.range(of: "\r\n- two").location, text.length] {
+            let caret = NSRange(location: position, length: 0)
+            try vexpectEqual(MarkdownList.edit(in: text, selection: caret)?.text, "\r\n- ", "preserve CRLF")
+        }
+    }
+
+    static func testListExitAndPlainText() throws {
+        for line in ["- ", "- [ ] ", "- [x]", "*    ", "10. ", "1) "] {
+            let text = "😀\n  " + line
+            let caret = NSRange(location: text.utf16.count, length: 0)
+            let range = NSRange(location: "😀\n  ".utf16.count, length: line.utf16.count)
+            try vexpectEqual(MarkdownList.edit(in: text as NSString, selection: caret),
+                             MarkdownList.Edit(range: range, text: ""), "remove only the marker")
+        }
+        for line in ["", "plain", "1.5 kg", "---", "-word", "1234567890. text", "- text\n"] {
+            let caret = NSRange(location: line.utf16.count, length: 0)
+            try vexpect(MarkdownList.edit(in: line as NSString, selection: caret) == nil, "leave \(line) alone")
+        }
+        for range in [NSRange(location: 2, length: 0), NSRange(location: 2, length: 4),
+                      NSRange(location: NSNotFound, length: 0)] {
+            try vexpect(MarkdownList.edit(in: "- item", selection: range) == nil, "preserve standard edit")
+        }
+    }
+
+    static func testSaveStatesBySlot() async throws {
+        try await withVersions { model, store, _, _ in
+            try vexpectEqual(model.saveState(for: 0), .saved, "initial status")
+            for index in 0...1 {
+                try VerificationWorkspace.blockSlot(store.fileURL(for: index))
+                model.select(index: index)
+                model.updateText("draft \(index)")
+                try vexpectEqual(model.saveState(for: index), .pending, "queued")
+            }
+            await model.flushPendingSaves()
+            try vexpectEqual(model.saveState(for: 0), .delayed, "first failure")
+            try vexpectEqual(model.saveState(for: 1), .delayed, "second failure")
+            try vexpectEqual(model.saveState(for: 2), .saved, "third untouched")
+            try FileManager.default.removeItem(at: store.fileURL(for: 0))
+            await model.flushPendingSaves()
+            try vexpectEqual(model.saveState(for: 0), .saved, "first retry succeeded")
+            try vexpectEqual(model.saveState(for: 1), .delayed, "second still blocked")
+            model.suspendFileStore()
+            try vexpectEqual(model.saveState(for: 1), .offline, "retry paused")
+        }
+    }
+
+    private static func unpack(_ snapshot: NoteExport, in folder: URL) async throws -> [String: String] {
+        let archive = folder.appendingPathComponent("Копия заметок.zip")
+        let output = folder.appendingPathComponent("unpacked")
+        try await snapshot.write(to: archive)
+        let ditto = Process()
+        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ditto.arguments = ["-x", "-k", archive.path, output.path]
+        try ditto.run()
+        ditto.waitUntilExit()
+        try vexpectEqual(ditto.terminationStatus, 0, "valid ZIP file")
+        let urls = try FileManager.default.contentsOfDirectory(at: output, includingPropertiesForKeys: nil)
+        return try Dictionary(uniqueKeysWithValues: urls.map { ($0.lastPathComponent, try VerificationWorkspace.read($0)) })
+    }
+
+    static func testExportSnapshot() async throws {
+        try await withVersions { model, store, _, _ in
+            let root = store.folderURL.deletingLastPathComponent()
+            let unrelated = store.folderURL.appendingPathComponent("private.md")
+            try "unrelated".write(to: unrelated, atomically: true, encoding: .utf8)
+            model.select(index: 6)
+            model.updateText("Ещё не сохранено 👩🏽‍💻\n")
+            guard let snapshot = model.exportSnapshot else { throw VerificationFailure("missing export") }
+            model.updateText("later edit")
+            let other = root.appendingPathComponent("other")
+            try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+            await model.attachFileStore(try NotesFileStore(url: other))
+            let files = try await unpack(snapshot, in: root)
+            try vexpectEqual(Set(files.keys), Set((1...7).map { "slot\($0).md" }), "only seven notes")
+            try vexpectEqual(files["slot1.md"], "original 🗒️", "original folder")
+            try vexpectEqual(files["slot2.md"], "", "empty notes included")
+            try vexpectEqual(files["slot7.md"], "Ещё не сохранено 👩🏽‍💻\n", "pending text at export time")
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 6)), "", "no forced save")
+        }
+    }
+
+    static func testExportConflict() async throws {
+        try await withVersions { model, store, recovery, _ in
+            model.updateText("mine")
+            try store.saveSynchronously(text: "theirs", index: 0)
+            await model.flushPendingSaves()
+            try vexpectEqual(model.saveState(for: 0), .conflict, "conflict shown")
+            guard let snapshot = model.exportSnapshot, snapshot.hasConflicts else {
+                throw VerificationFailure("missing conflicting versions")
+            }
+            let files = try await unpack(snapshot, in: store.folderURL.deletingLastPathComponent())
+            try vexpectEqual(files.count, 8, "one extra file")
+            try vexpectEqual(files["slot1.md"], "mine", "editor text")
+            try vexpectEqual(files["slot1-conflict.md"], "theirs", "conflict text")
+            try vexpectEqual(model.saveState(for: 0), .conflict, "export leaves decision open")
+            try vexpectEqual(recovery.contents(ofSlotAt: 0), "mine", "draft still safe")
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "theirs", "disk still safe")
+        }
+    }
+
+    static func testExportGuard() async throws {
+        try await withVersions { model, store, recovery, _ in
+            guard let snapshot = model.exportSnapshot else { throw VerificationFailure("no snapshot") }
+            do {
+                try await snapshot.write(to: store.fileURL(for: 0))
+                throw VerificationFailure("export overwrote a note")
+            } catch CocoaError.fileWriteInvalidFileName {}
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "original 🗒️", "existing note intact")
+            model.detachFileStore()
+            try vexpect(model.exportSnapshot == nil, "detached contents unavailable")
+            recovery.mirror(text: "draft", index: 0)
+            await model.attachFileStore(store)
+            try vexpectEqual(model.saveState(for: 0), .recovery, "pending recovery shown")
+            try vexpect(model.exportSnapshot == nil, "no ambiguous archive before recovery decision")
+        }
+    }
 
     static func testEditorPreferences() throws {
         let preferences = InMemorySettingsStore()

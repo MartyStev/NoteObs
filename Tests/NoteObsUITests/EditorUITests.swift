@@ -92,14 +92,18 @@ struct EditorUITests {
     }
 
     private static func key(_ code: UInt16, _ characters: String, in window: NSWindow,
-                            modifiers: NSEvent.ModifierFlags = .command) throws {
+                            modifiers: NSEvent.ModifierFlags = .command, queued: Bool = false) throws {
         guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
                                            timestamp: 0, windowNumber: window.windowNumber, context: nil,
                                            characters: characters, charactersIgnoringModifiers: characters,
                                            isARepeat: false, keyCode: code) else {
             throw VerificationFailure("could not create keyboard event")
         }
-        NSApp.sendEvent(event)
+        if queued {
+            NSApp.postEvent(event, atStart: false)
+        } else {
+            NSApp.sendEvent(event)
+        }
     }
 
     private static func run() async throws {
@@ -131,7 +135,14 @@ struct EditorUITests {
         guard let editor = textViews(panel.contentView!).first as? NSTextViewCustom else {
             throw VerificationFailure("missing Markdown editor")
         }
-        panel.makeFirstResponder(editor)
+        // Window transitions finish asynchronously. A real user can type only after the
+        // editor regains focus, including when a comparison window has just closed.
+        func focusEditor() async throws {
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(editor)
+            try await wait("editor focus") { panel.isVisible && panel.firstResponder === editor }
+        }
+        try await focusEditor()
         let edited = initial + " ✅"
         editor.insertText(" ✅", replacementRange: NSRange(location: initial.utf16.count, length: 0))
         try await wait("typed text") { model.slots[0].text == edited }
@@ -157,6 +168,31 @@ struct EditorUITests {
         try await wait("return to editor") { model.search == nil && panel.firstResponder === editor }
         print("  ok    search, Unicode selection and keyboard focus")
 
+        try key(19, "2", in: panel)
+        try await wait("empty second note") { editor.string.isEmpty && model.selectedIndex == 1 }
+        try await focusEditor()
+        let task = "- [x] Сделано ✅"
+        editor.insertText(task, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        try key(36, "\r", in: panel, modifiers: [], queued: true)
+        let continued = task + "\n- [ ] "
+        try await wait("new unchecked item") { editor.string == continued && model.slots[1].text == continued }
+        try vexpectEqual(editor.selectedRange(), NSRange(location: continued.utf16.count, length: 0), "caret after marker")
+        try key(36, "\r", in: panel, modifiers: [], queued: true)
+        try await wait("empty item removed") { editor.string == task + "\n" }
+        try await wait("undo available") { editor.undoManager?.canUndo == true && editor.undoManager?.groupingLevel == 0 }
+        try vexpect(editor.tryToPerform(NSSelectorFromString("undo:"), with: nil), "editor handles undo")
+        try await wait("undo list exit") { editor.string == continued && model.slots[1].text == continued }
+        await model.flushPendingSaves()
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 1)), continued, "list edit persisted")
+        try vexpect(editor.tryToPerform(NSSelectorFromString("redo:"), with: nil), "editor handles redo")
+        try await wait("redo list exit") { editor.string == task + "\n" && model.slots[1].text == editor.string }
+        await model.flushPendingSaves()
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 1)), task + "\n", "redo persisted")
+        editor.setSelectedRange(NSRange(location: task.utf16.count, length: 0))
+        try key(36, "\r", in: panel, modifiers: .shift, queued: true)
+        try await wait("plain line break") { editor.string == task + "\n\n" }
+        print("  ok    list continuation, empty items, undo, redo and Shift-Return")
+
         try key(18, "1", in: panel)
         try await wait("edited first note") { editor.string == edited }
         func compare(_ expected: Set<String>, button: String) async throws {
@@ -178,10 +214,12 @@ struct EditorUITests {
         try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), initial, "restored file")
         print("  ok    history comparison and restore button")
 
-        panel.makeFirstResponder(editor)
+        try await focusEditor()
         editor.insertText("local", replacementRange: NSRange(location: 0, length: initial.utf16.count))
+        try vexpectEqual(model.slots[0].text, "local", "edit delivered before external change")
         try store.saveSynchronously(text: "external", index: 0)
         await model.flushPendingSaves()
+        try vexpectEqual(model.conflicts[0]?.disk, "external", "conflict detected before comparison")
         try await compare(["local", "external"], button: "conflict.keepFile")
         try await wait("file chosen") { editor.string == "external" && model.conflicts.isEmpty }
         let versions = try await model.versions(index: 0, session: session)

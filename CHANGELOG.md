@@ -2,6 +2,17 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match `CFBundleShortVersionString`.
 
+## [1.1] — 2026-12-15
+
+### Added
+- Return continues Markdown bullet lists, numbered items and checklists at the end of a line. An empty item exits the list. Shift-Return keeps the regular line break.
+- Save indicators next to the seven note selectors identify pending writes, retries, paused access, recovery and conflicts. The status is also available in tooltips and to VoiceOver.
+- The menu bar context menu exports all seven notes to a ZIP file. The snapshot includes unsaved edits and an extra file for each unresolved conflict.
+- Six regression scenarios cover lists, per-note save status and archive contents. A native editor scenario checks checklist editing, Undo, Redo and Shift-Return.
+
+### Fixed
+- Undo and Redo synchronize the editor and saved file when AppKit changes text storage without delivering its usual editing notification.
+
 ## [1.0] — 2026-12-15
 
 ### Added

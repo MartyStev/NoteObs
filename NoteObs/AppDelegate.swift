@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import SwiftUI
+import UniformTypeIdentifiers
 
 extension NSApplication {
     /// `activate(ignoringOtherApps:)` is deprecated from macOS 14, where `activate()` replaces it.
@@ -265,6 +266,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var settingsWindow: NSWindow?
     private var settingsWindowController: NSWindowController?
     private var cancellables = Set<AnyCancellable>()
+    private var isExporting = false
     private var isResizingFromWindow = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -374,6 +376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func showContextMenu() {
         let menu = NSMenu()
+        menu.autoenablesItems = false
         
         let headerItem = NSMenuItem(title: "Заметки NoteObs", action: nil, keyEquivalent: "")
         headerItem.isEnabled = false
@@ -402,6 +405,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         openFolderItem.isEnabled = container.settings.canOpenFolderInFinder
         menu.addItem(openFolderItem)
 
+        let exportItem = NSMenuItem(title: isExporting ? "Экспортируем заметки…" : "Экспортировать заметки в ZIP…",
+                                    action: #selector(exportNotes), keyEquivalent: "")
+        exportItem.target = self
+        exportItem.isEnabled = !isExporting && container.viewModel.exportSnapshot != nil
+        menu.addItem(exportItem)
+
         let settingsItem = NSMenuItem(title: "Настройки…", action: #selector(showSettingsWindow), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -428,6 +437,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func openFolderFromMenu() {
         container.settings.openFolderInFinder()
+    }
+
+    @objc private func exportNotes() {
+        guard !isExporting, let snapshot = container.viewModel.exportSnapshot else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.zip]
+        panel.nameFieldStringValue = "NoteObs.zip"
+        panel.prompt = "Экспортировать"
+        panel.message = snapshot.hasConflicts
+            ? "В архив войдут текущие тексты семи заметок. Версии из папки для нерешённых конфликтов получат суффикс -conflict."
+            : "В архив войдут текущие тексты семи заметок, включая несохранённые правки."
+        NSApp.bringToFront()
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        isExporting = true
+        Task {
+            defer { isExporting = false }
+            do {
+                try await snapshot.write(to: url)
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } catch {
+                let alert = NSAlert(error: error)
+                alert.messageText = "Не удалось экспортировать заметки"
+                alert.runModal()
+            }
+        }
     }
 
     @objc private func quitApp() {

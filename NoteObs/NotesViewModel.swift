@@ -17,8 +17,26 @@ final class NotesViewModel: ObservableObject {
     private(set) var editorSession = UUID()
     @Published var slots: [NoteSlot]
 
-    /// Text that is typed but not on disk yet. Shown as a non-blocking hint instead of an alert.
-    @Published private(set) var isSaveFailing = false
+    @Published private var failingSlots: Set<Int> = []
+    var isSaveFailing: Bool { !failingSlots.isEmpty }
+
+    enum SaveState: String {
+        case saved = "Сохранено в папке"
+        case pending = "Сохранение…"
+        case delayed = "Запись задерживается"
+        case conflict = "Конфликт версий"
+        case offline = "Нет доступа к папке"
+        case recovery = "Есть невосстановленный черновик"
+    }
+
+    func saveState(for index: Int) -> SaveState {
+        if conflicts[index] != nil { return .conflict }
+        guard let saves else { return .offline }
+        if failingSlots.contains(index) { return .delayed }
+        if saves.isPending(index) { return .pending }
+        if recoveryOffers.contains(where: { $0.index == index }) { return .recovery }
+        return .saved
+    }
 
     @Published private(set) var conflicts: [Int: NoteConflict] = [:]
     @Published private(set) var versionSession: UUID?
@@ -95,6 +113,11 @@ final class NotesViewModel: ObservableObject {
     deinit {
         searchTask?.cancel()
         externalChangeMonitor?.stop()
+    }
+
+    var exportSnapshot: NoteExport? {
+        guard let contentFolderKey, contentFolderKey == attachedPath, recoveryOffers.isEmpty else { return nil }
+        return NoteExport(texts: slots.map(\.text), conflicts: conflicts)
     }
 
     func select(index: Int) {
@@ -204,7 +227,7 @@ final class NotesViewModel: ObservableObject {
             self.historyFailures.remove(index)
             self.historyRevision[index, default: 0] &+= 1
         }
-        coordinator.onFailureState = { [weak self] failing in self?.isSaveFailing = failing }
+        coordinator.onFailureState = { [weak self] failing in self?.failingSlots = failing }
         coordinator.onFolderError = { [weak self] index, error in
             if error == .slotUnreadable {
                 self?.closeFolderOverUnreadableSlots([index])

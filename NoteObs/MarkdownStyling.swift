@@ -51,6 +51,7 @@ final class MarkdownStylingTracker: NSObject, NSTextStorageDelegate {
     private var styledFont: NSFont?
     private var pending: NSRange?
     private var multipleEdits = false
+    var hasPendingCharacters: Bool { pending != nil }
 
     func textStorage(
         _ textStorage: NSTextStorage,

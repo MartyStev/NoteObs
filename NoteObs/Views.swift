@@ -167,6 +167,7 @@ struct HeaderBarView: View {
                 SlotSelectorView(
                     slots: viewModel.slots,
                     selectedIndex: viewModel.selectedIndex,
+                    saveStates: viewModel.slots.map { viewModel.saveState(for: $0.id) },
                     theme: theme,
                     onSelect: { index in
                         withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
@@ -217,6 +218,7 @@ struct HeaderBarView: View {
 struct SlotSelectorView: View {
     let slots: [NoteSlot]
     let selectedIndex: Int
+    let saveStates: [NotesViewModel.SaveState]
     let theme: NoteTheme
     let onSelect: (Int) -> Void
 
@@ -224,6 +226,7 @@ struct SlotSelectorView: View {
         HStack(spacing: 4) {
             ForEach(slots) { slot in
                 let isActive = selectedIndex == slot.id
+                let state = saveStates[slot.id]
                 // Stops at the first visible character instead of trimming the whole note per keystroke.
                 let hasContent = slot.text.contains { !$0.isWhitespace }
                 let slotColor = Color(slot.color)
@@ -257,12 +260,33 @@ struct SlotSelectorView: View {
                     .shadow(color: isActive ? slotColor.opacity(0.5) : .clear, radius: 4, x: 0, y: 0)
                 }
                 .buttonStyle(.plain)
-                .help("Заметка \(slot.id + 1) (⌘\(slot.id + 1))")
+                .overlay(alignment: .bottomTrailing) {
+                    if let icon = badge(state) {
+                        Image(systemName: icon)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(state == .pending ? theme.secondaryTextColor : Color.orange)
+                            .background(theme.backgroundColor, in: Circle())
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .help("Заметка \(slot.id + 1) (⌘\(slot.id + 1)) — \(state.rawValue)")
                 .accessibilityLabel("Заметка \(slot.id + 1)")
                 .controlIdentifier("note.\(slot.id + 1)")
-                .accessibilityValue(hasContent ? "есть текст" : "пустая")
+                .accessibilityValue((hasContent ? "есть текст" : "пустая") + ", " + state.rawValue)
                 .accessibilityAddTraits(isActive ? .isSelected : [])
             }
+        }
+    }
+
+    private func badge(_ state: NotesViewModel.SaveState) -> String? {
+        switch state {
+        case .saved: return nil
+        case .pending: return "clock.fill"
+        case .delayed: return "exclamationmark.circle.fill"
+        case .conflict: return "exclamationmark.triangle.fill"
+        case .offline: return "pause.circle.fill"
+        case .recovery: return "arrow.uturn.backward.circle.fill"
         }
     }
 }
@@ -575,9 +599,38 @@ struct MarkdownTextView: NSViewRepresentable {
             parent.viewModel.rememberCursor(textView.selectedRange().location, slot: parent.slot, session: parent.session)
         }
 
+        // A window can acquire its undo manager after the view is attached. Bind when
+        // editing actually starts, and follow any later change of undo manager.
+        private weak var observedUndoManager: UndoManager?
+
+        private func observeUndo(_ manager: UndoManager?) {
+            guard observedUndoManager !== manager else { return }
+            observedUndoManager = manager
+            let center = NotificationCenter.default
+            for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+                center.removeObserver(self, name: name, object: nil)
+                if let manager {
+                    center.addObserver(self, selector: #selector(undoOrRedoFinished(_:)), name: name, object: manager)
+                }
+            }
+        }
+
+        // TextKit can update storage without sending textDidChange during undo/redo.
+        @objc private func undoOrRedoFinished(_ notification: Notification) {
+            guard let textView, !textView.hasMarkedText(), textView.undoManager === observedUndoManager,
+                  stylingTracker.hasPendingCharacters else { return }
+            syncEditor(textView, notification: notification)
+        }
+
         func textDidChange(_ notification: Notification) {
-            guard !isApplying, let textView = notification.object as? NSTextViewCustom,
-                  parent.slot == parent.viewModel.selectedIndex, parent.session == parent.viewModel.editorSession else { return }
+            guard let textView = notification.object as? NSTextViewCustom else { return }
+            observeUndo(textView.undoManager)
+            syncEditor(textView, notification: notification)
+        }
+
+        private func syncEditor(_ textView: NSTextViewCustom, notification: Notification) {
+            guard !isApplying, parent.slot == parent.viewModel.selectedIndex,
+                  parent.session == parent.viewModel.editorSession else { return }
             let newText = textView.string
             if parent.viewModel.slots[parent.slot].text != newText {
                 parent.viewModel.updateText(newText)
@@ -641,6 +694,23 @@ final class NSTextViewCustom: NSTextView {
     var onToggleCheckboxShortcut: (() -> Void)?
 
     private static let keyCodeC: UInt16 = 8
+
+    override func insertNewline(_ sender: Any?) {
+        let modifiers = NSApp.currentEvent?.modifierFlags ?? []
+        guard !hasMarkedText(), selectedRanges.count == 1,
+              modifiers.isDisjoint(with: [.command, .control, .option, .shift]),
+              let edit = MarkdownList.edit(in: string as NSString, selection: selectedRange()) else {
+            super.insertNewline(sender)
+            return
+        }
+        guard shouldChangeText(in: edit.range, replacementString: edit.text) else { return }
+        breakUndoCoalescing()
+        replaceCharacters(in: edit.range, with: edit.text)
+        setSelectedRange(NSRange(location: edit.range.location + edit.text.utf16.count, length: 0))
+        didChangeText()
+        scrollRangeToVisible(selectedRange())
+        breakUndoCoalescing()
+    }
 
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
