@@ -119,6 +119,7 @@ public enum NotesVerificationSuite {
     /// Building the list needs no main-actor state; only the scenario bodies do.
     nonisolated public static var cases: [VerificationCase] {
         [
+            VerificationCase(name: "isolated editor preferences survive a restart") { try testEditorPreferences() },
             VerificationCase(name: "typing persists the selected slot") { try await testUpdateTextPersistsSelectedSlot() },
             VerificationCase(name: "sequential updates keep the newest value") { try await testSequentialUpdatesKeepNewestValue() },
             VerificationCase(name: "external edits are picked up from disk") { try await testRefreshFromDiskPicksUpExternalChanges() },
@@ -207,6 +208,31 @@ public enum NotesVerificationSuite {
     }
 
     // MARK: - Scenarios
+
+    static func testEditorPreferences() throws {
+        let preferences = InMemorySettingsStore()
+        let settings = AppSettings(preferences: preferences)
+        try vexpect(!settings.hasFolderSelection, "test settings start empty")
+        settings.notesFolderPath = "/test/folder"
+        settings.fontSize = 17
+        settings.fontFamily = .serif
+        settings.themeColor = NSColor.red
+        settings.backgroundOpacity = 0
+        settings.windowWidth = 900
+        settings.windowHeight = 560
+        settings.quickAccessKey = .disabled
+        let restored = AppSettings(preferences: preferences)
+        try vexpectEqual(restored.notesFolderPath, "/test/folder", "folder selection restored")
+        try vexpectEqual(restored.fontSize, 17, "font size restored")
+        try vexpectEqual(restored.fontFamily, .serif, "font restored")
+        try vexpectEqual(restored.backgroundOpacity, 0, "transparent is distinct from missing")
+        try vexpectEqual(restored.windowWidth, 900, "width restored")
+        try vexpectEqual(restored.windowHeight, 560, "height restored")
+        try vexpectEqual(restored.quickAccessKey, .disabled, "shortcut restored")
+        try vexpect(restored.themeColor.redComponent > 0.9, "theme restored")
+        let independent = AppSettings(preferences: InMemorySettingsStore())
+        try vexpect(!independent.hasFolderSelection, "preferences are scoped to one store")
+    }
 
     static func testUpdateTextPersistsSelectedSlot() async throws {
         let folder = try VerificationWorkspace.makeFolder()

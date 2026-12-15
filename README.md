@@ -79,21 +79,26 @@ A cloud folder behaves differently from a local disk: access may wait for a macO
 
 ## Installation
 
-After `make release-app`, the build is in `dist/` (not tracked in git): `NoteObs.app`, `NoteObs.dmg` and a zip archive. Drag `NoteObs.app` into Applications.
+Open `NoteObs.dmg` and drag NoteObs to Applications, or unpack the ZIP and move the application there. The same bundle contains native Apple silicon and Intel executables. On first launch, select a folder for your seven Markdown files.
 
-The build is ad-hoc signed (no Developer ID), so on another Mac macOS will warn about an unidentified developer on first launch: right-click the app and choose "Open".
+Local and CI builds use an ad-hoc signature by default. macOS may block a downloaded copy without Developer ID signing and notarization. See [the release guide](docs/RELEASING.md) for signing options and package checks.
 
 ## Building from source
 
-Requires macOS 13+ and Swift 6.2 (Command Line Tools are enough; Xcode is optional).
+Requires macOS 13+ and Swift 6.2 or newer. Command Line Tools are sufficient.
 
 ```bash
-make verify        # build and run the verification scenarios against real folders
-make release-app   # release build, checks, NoteObs.app + dmg + zip in dist/
-make icon          # redraw the icon, Assets/AppIcon.icns
+make verify        # SwiftPM build and regression scenarios
+make verify-ui     # AppKit and SwiftUI tests in a logged-in macOS session
+make release-app   # universal app, DMG, ZIP and SHA256SUMS in dist/
+make icon          # redraw Assets/AppIcon.icns
 ```
 
-`make verify` is the regression gate: the scenarios in `NoteObs/Verification.swift` run against temporary folders and never touch your notes or settings. They live inside the app itself (`NoteObs --verify`) because a Command Line Tools installation has no XCTest, so `swift test` would build fine and run zero tests.
+The regression suite in `NoteObs/Verification.swift` runs in temporary folders via `NoteObs --verify`. The XCTest wrapper is optional. On a Command Line Tools installation `swift test` can report success with zero tests, so use the Make targets above.
+
+The UI suite compiles a separate executable that hosts the real editor and comparison views. It sends events to its own transparent windows and uses in-memory preferences and temporary files. It checks typing, note switching, cursor positions, search, history restoration and conflict resolution. It does not register a global shortcut.
+
+[GitHub Actions](.github/workflows/macos.yml) runs both suites on pull requests and pushes to `main`. A matching version tag or a manual run also builds downloadable distribution artifacts. Previous builds can be kept separately with `make release-app DIST=dist/1.0`.
 
 ## Project layout
 
@@ -115,19 +120,21 @@ make icon          # redraw the icon, Assets/AppIcon.icns
 | `NoteNavigation.swift` | Background search and per-folder cursor positions |
 | `Verification.swift` | The verification scenarios (`make verify`) |
 | `Tests/NoteObsTests` | A thin wrapper that shows the same scenarios in Xcode's test navigator |
+| `Tests/NoteObsUITests` | Native editor and comparison window tests |
+| `Tools/release.sh` | Universal build, code signing, optional notarization and package verification |
 | `Tools/make-icon.swift` | The icon: the Big Dipper, one star per note, each in its note's color |
 
 Repository structure:
 
 ```
 NoteObs/            app sources (Swift, Info.plist)
-Tests/              scenario wrapper for Xcode
-Tools/              icon drawing script
+Tests/              UI checks and regression wrapper for Xcode
+Tools/              release and icon scripts
 Assets/             the finished AppIcon.icns
-docs/               images for this README (icon, screenshots)
+docs/               release guide and images
 Package.swift       SwiftPM build (swift build / make)
 NoteObs.xcodeproj   Xcode project (same sources)
-Makefile            verify, release-app, icon
+Makefile            verify, verify-ui, release-app, icon
 CHANGELOG.md        what changed in each version
 LICENSE             MIT license
 ```

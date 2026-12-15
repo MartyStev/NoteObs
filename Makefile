@@ -1,44 +1,30 @@
 # NoteObs — menu bar notes for macOS.
-#
-# `make verify` is the regression gate: NoteObs/Verification.swift runs its scenarios against real
-# folders on disk. It lives in the app target because a Command Line Tools installation has no
-# XCTest module, so `swift test` would build fine and run zero tests.
-
 SWIFT ?= swift
-BIN_DIR := $(shell $(SWIFT) build -c debug --show-bin-path)
+SWIFTC ?= swiftc
+DIST ?= dist
+UI_SOURCES := $(filter-out NoteObs/NoteObsApp.swift,$(wildcard NoteObs/*.swift)) $(wildcard Tests/NoteObsUITests/*.swift)
 
-.PHONY: verify build release-app icon clean
+.PHONY: build verify verify-ui release-app icon clean
 
 build:
 	$(SWIFT) build
 
-## Runs every scenario in NoteObs/Verification.swift against real folders on disk.
-verify:
-	$(SWIFT) build
-	$(BIN_DIR)/NoteObs --verify
+verify: build
+	"$$($(SWIFT) build --show-bin-path)/NoteObs" --verify
 
-VERSION := $(shell /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' NoteObs/Info.plist)
-DIST := dist
-APP := $(DIST)/NoteObs.app
+# Same views, separate executable and temporary storage. Requires a macOS GUI session.
+verify-ui: .build/NoteObsUITests
+	.build/NoteObsUITests
 
-## Builds the release binary, runs the checks against it, and packs dist/NoteObs.app (signed ad hoc:
-## there is no Developer ID here) together with a zip and a dmg of it.
+.build/NoteObsUITests: $(UI_SOURCES) Makefile
+	mkdir -p .build
+	$(SWIFTC) -D NOTEOBS_UI_TESTS -swift-version 6 -target $$(uname -m)-apple-macosx13.0 \
+		-whole-module-optimization -parse-as-library -o "$@" $(UI_SOURCES)
+
+# Both architectures are built from the same sources. Run the signed app's checks before packing.
 release-app:
-	$(SWIFT) build -c release
-	"$$($(SWIFT) build -c release --show-bin-path)/NoteObs" --verify
-	rm -rf "$(APP)"
-	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
-	cp "$$($(SWIFT) build -c release --show-bin-path)/NoteObs" "$(APP)/Contents/MacOS/NoteObs"
-	cp NoteObs/Info.plist "$(APP)/Contents/Info.plist"
-	cp Assets/AppIcon.icns "$(APP)/Contents/Resources/AppIcon.icns"
-	printf 'APPL????' > "$(APP)/Contents/PkgInfo"
-	codesign --force --sign - --timestamp=none "$(APP)"
-	codesign --verify --strict "$(APP)"
-	rm -f "$(DIST)/NoteObs-$(VERSION)-macOS-Release.zip" "$(DIST)/NoteObs.dmg"
-	cd "$(DIST)" && ditto -c -k --keepParent NoteObs.app "NoteObs-$(VERSION)-macOS-Release.zip"
-	hdiutil create -quiet -volname NoteObs -srcfolder "$(APP)" -ov -format UDZO "$(DIST)/NoteObs.dmg"
+	SWIFT="$(SWIFT)" bash Tools/release.sh "$(DIST)"
 
-## Redraws Assets/AppIcon.icns from Tools/make-icon.swift (the Big Dipper, one star per note).
 icon:
 	rm -rf .build/AppIcon.iconset
 	$(SWIFT) Tools/make-icon.swift .build/AppIcon.iconset

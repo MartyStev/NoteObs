@@ -1,0 +1,45 @@
+name: NoteObs macOS
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check project files and Swift toolchain
+        run: |
+          swift --version
+          plutil -lint NoteObs/Info.plist NoteObs.xcodeproj/project.pbxproj
+          bash -n Tools/release.sh
+      - name: Run regression checks
+        run: make verify
+      - name: Run AppKit tests
+        run: make verify-ui
+      - name: Build and verify universal packages
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: make release-app
+      - name: Archive distribution files
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: NoteObs-macOS-${{ github.sha }}
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            dist/NoteObs.dmg
+            dist/NoteObs-*-macOS-Release.zip
+            dist/SHA256SUMS

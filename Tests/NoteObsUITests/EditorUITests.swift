@@ -1,0 +1,191 @@
+import AppKit
+import SwiftUI
+
+/// SwiftUI can omit its accessibility tree when no assistive client is connected.
+/// A non-interactive background supplies only the button bounds to the test process.
+struct ControlMarker: NSViewRepresentable {
+    let id: String
+
+    final class Marker: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> Marker { Marker() }
+    func updateNSView(_ view: Marker, context: Context) {
+        view.identifier = NSUserInterfaceItemIdentifier(id)
+    }
+}
+
+/// A separate executable hosts the real views in transparent windows. All input is sent to
+/// this process. No global hot key, production defaults, folder picker or login item is used.
+@main
+@MainActor
+struct EditorUITests {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 60) {
+            print("UI checks exceeded the 60 second deadline")
+            exit(1)
+        }
+        Task {
+            do {
+                try await run()
+                print("all UI checks passed")
+                exit(0)
+            } catch {
+                print("UI check failed: \(error)")
+                exit(1)
+            }
+        }
+        app.run()
+    }
+
+    private static func wait(_ description: String, until ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !ready() {
+            if ContinuousClock.now >= deadline { throw VerificationFailure("timeout waiting for \(description)") }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    private static func host<Content: View>(_ view: Content, width: CGFloat, height: CGFloat) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.contentViewController = NSHostingController(rootView: view)
+        window.setContentSize(NSSize(width: width, height: height))
+        window.makeKeyAndOrderFront(nil)
+        return window
+    }
+
+    private static func textViews(_ view: NSView) -> [NSTextView] {
+        if let text = view as? NSTextView, !text.isFieldEditor { return [text] }
+        return view.subviews.flatMap { textViews($0) }
+    }
+
+    private static func press(_ id: String, in window: NSWindow) async throws {
+        func marker(in view: NSView) -> NSView? {
+            if view.identifier?.rawValue == id { return view }
+            for child in view.subviews {
+                if let result = marker(in: child) { return result }
+            }
+            return nil
+        }
+        try await wait("button \(id)") {
+            guard let root = window.contentView, let view = marker(in: root) else { return false }
+            return !view.bounds.isEmpty && root.bounds.contains(view.convert(view.bounds, to: root))
+        }
+        guard let view = marker(in: window.contentView!) else { throw VerificationFailure("missing button") }
+        let point = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        // AppKit buttons wait for mouseUp inside mouseDown. Queue both before dispatch.
+        for type in [NSEvent.EventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                timestamp: ProcessInfo.processInfo.systemUptime,
+                                                windowNumber: window.windowNumber, context: nil,
+                                                eventNumber: 0, clickCount: 1, pressure: 1) else {
+                throw VerificationFailure("could not create mouse event")
+            }
+            NSApp.postEvent(event, atStart: false)
+        }
+    }
+
+    private static func key(_ code: UInt16, _ characters: String, in window: NSWindow,
+                            modifiers: NSEvent.ModifierFlags = .command) throws {
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                           timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                           characters: characters, charactersIgnoringModifiers: characters,
+                                           isARepeat: false, keyCode: code) else {
+            throw VerificationFailure("could not create keyboard event")
+        }
+        NSApp.sendEvent(event)
+    }
+
+    private static func run() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("notes")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let store = try NotesFileStore(url: folder)
+        let initial = "Первая строка"
+        let last = "📍 Вторая строка"
+        try store.saveSynchronously(text: initial, index: 0)
+        try store.saveSynchronously(text: last, index: 6)
+
+        let preferences = InMemorySettingsStore()
+        let settings = AppSettings(preferences: preferences)
+        settings.setFolderState(.available)
+        let model = NotesViewModel(cursorPreferences: preferences, recoveryBase: root.appendingPathComponent("recovery"))
+        defer { model.settleRecoveryForTermination(); model.detachFileStore() }
+        await model.attachFileStore(store)
+        guard let session = model.versionSession else { throw VerificationFailure("failed to attach folder") }
+        let panel = host(ContentView(viewModel: model, settings: settings, windowState: WindowState()),
+                         width: 440, height: 280)
+        NSApp.bringToFront()
+        let shortcuts = NoteShortcutMonitor()
+        shortcuts.isNotesWindow = { $0 === panel }
+        shortcuts.start(viewModel: model, settings: settings)
+        defer { shortcuts.stop(); panel.close() }
+        try await wait("editor") { textViews(panel.contentView!).first?.string == initial }
+        guard let editor = textViews(panel.contentView!).first as? NSTextViewCustom else {
+            throw VerificationFailure("missing Markdown editor")
+        }
+        panel.makeFirstResponder(editor)
+        let edited = initial + " ✅"
+        editor.insertText(" ✅", replacementRange: NSRange(location: initial.utf16.count, length: 0))
+        try await wait("typed text") { model.slots[0].text == edited }
+        editor.setSelectedRange(NSRange(location: 4, length: 0))
+        try await wait("remembered cursor") { model.editorSelection().location == 4 }
+        try await press("note.7", in: panel)
+        try await wait("seventh note") { editor.string == last && model.selectedIndex == 6 }
+        await model.flushPendingSaves()
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), edited, "outgoing note saved")
+        try key(18, "1", in: panel)
+        try await wait("first note and cursor") { editor.string == edited && editor.selectedRange().location == 4 }
+        print("  ok    typing, note buttons, keyboard switching and cursor restoration")
+
+        try key(3, "f", in: panel)
+        try await wait("search field focus") { (panel.firstResponder as? NSTextView)?.isFieldEditor == true }
+        guard let field = panel.firstResponder as? NSTextView else { throw VerificationFailure("missing field") }
+        field.insertText("строка", replacementRange: field.selectedRange())
+        try await wait("two matches") { model.search?.matches.count == 2 && editor.selectedRange().length == 6 }
+        try key(36, "\r", in: panel, modifiers: [])
+        let match = (last as NSString).range(of: "строка")
+        try await wait("next match") { editor.string == last && editor.selectedRange() == match }
+        try key(53, "\u{1B}", in: panel, modifiers: [])
+        try await wait("return to editor") { model.search == nil && panel.firstResponder === editor }
+        print("  ok    search, Unicode selection and keyboard focus")
+
+        try key(18, "1", in: panel)
+        try await wait("edited first note") { editor.string == edited }
+        func compare(_ expected: Set<String>, button: String) async throws {
+            var dismissed = false
+            let window = host(NoteVersionsView(model: model, index: 0, session: session,
+                                               close: { dismissed = true }), width: 620, height: 340)
+            defer { window.close() }
+            try await wait("comparison panes") {
+                let panes = textViews(window.contentView!)
+                return panes.count == 2 && Set(panes.map(\.string)) == expected &&
+                    panes.allSatisfy { !$0.isEditable && $0.isSelectable && $0.visibleRect.width > 100 }
+            }
+            try await press(button, in: window)
+            try await wait("comparison dismissed") { dismissed }
+        }
+        try await compare([edited, initial], button: "history.restore")
+        try await wait("restored editor") { editor.string == initial }
+        await model.flushPendingSaves()
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), initial, "restored file")
+        print("  ok    history comparison and restore button")
+
+        panel.makeFirstResponder(editor)
+        editor.insertText("local", replacementRange: NSRange(location: 0, length: initial.utf16.count))
+        try store.saveSynchronously(text: "external", index: 0)
+        await model.flushPendingSaves()
+        try await compare(["local", "external"], button: "conflict.keepFile")
+        try await wait("file chosen") { editor.string == "external" && model.conflicts.isEmpty }
+        let versions = try await model.versions(index: 0, session: session)
+        try vexpectEqual(versions.first?.text, "local", "draft still recoverable")
+        print("  ok    conflict choice updates editor and preserves draft")
+    }
+}

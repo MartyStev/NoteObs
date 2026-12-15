@@ -77,9 +77,11 @@ enum BlurMaterial: String, CaseIterable, Identifiable {
 
 @MainActor
 final class AppSettings: ObservableObject {
+    private let preferences: SettingsStore
+
     @Published var notesFolderPath: String {
         didSet {
-            UserDefaults.standard.set(notesFolderPath, forKey: Self.userDefaultsKey)
+            preferences.set(notesFolderPath, forKey: Self.userDefaultsKey)
         }
     }
 
@@ -87,48 +89,48 @@ final class AppSettings: ObservableObject {
 
     @Published var themeColor: NSColor {
         didSet {
-            UserDefaults.standard.set(Self.encodeColor(themeColor), forKey: Self.themeColorKey)
+            preferences.set(Self.encodeColor(themeColor), forKey: Self.themeColorKey)
         }
     }
 
     @Published var fontSize: Double {
         didSet {
-            UserDefaults.standard.set(fontSize, forKey: Self.fontSizeKey)
+            preferences.set(fontSize, forKey: Self.fontSizeKey)
         }
     }
 
     @Published var fontFamily: AppFontFamily {
         didSet {
-            UserDefaults.standard.set(fontFamily.rawValue, forKey: Self.fontFamilyKey)
+            preferences.set(fontFamily.rawValue, forKey: Self.fontFamilyKey)
         }
     }
 
     @Published var backgroundOpacity: Double {
         didSet {
-            UserDefaults.standard.set(backgroundOpacity, forKey: Self.backgroundOpacityKey)
+            preferences.set(backgroundOpacity, forKey: Self.backgroundOpacityKey)
         }
     }
 
     @Published var blurMaterial: BlurMaterial {
         didSet {
-            UserDefaults.standard.set(blurMaterial.rawValue, forKey: Self.blurMaterialKey)
+            preferences.set(blurMaterial.rawValue, forKey: Self.blurMaterialKey)
         }
     }
 
     @Published var windowWidth: Double {
         didSet {
-            UserDefaults.standard.set(windowWidth, forKey: Self.windowWidthKey)
+            preferences.set(windowWidth, forKey: Self.windowWidthKey)
         }
     }
 
     @Published var windowHeight: Double {
         didSet {
-            UserDefaults.standard.set(windowHeight, forKey: Self.windowHeightKey)
+            preferences.set(windowHeight, forKey: Self.windowHeightKey)
         }
     }
 
     @Published var quickAccessKey: QuickAccessKey {
-        didSet { UserDefaults.standard.set(quickAccessKey.rawValue, forKey: Self.quickAccessKeyName) }
+        didSet { preferences.set(quickAccessKey.rawValue, forKey: Self.quickAccessKeyName) }
     }
     @Published var quickAccessUnavailable = false
 
@@ -138,7 +140,7 @@ final class AppSettings: ObservableObject {
             let desired = launchAtLoginEnabled
             let previous = oldValue
 
-            UserDefaults.standard.set(desired, forKey: Self.launchAtLoginKey)
+            preferences.set(desired, forKey: Self.launchAtLoginKey)
 
             launchAtLoginApplyTask?.cancel()
             launchAtLoginApplyTask = Task { @MainActor in
@@ -148,7 +150,7 @@ final class AppSettings: ObservableObject {
                     await presentLaunchAtLoginError(error)
                     isInternalLaunchAtLoginUpdate = true
                     launchAtLoginEnabled = previous
-                    UserDefaults.standard.set(previous, forKey: Self.launchAtLoginKey)
+                    preferences.set(previous, forKey: Self.launchAtLoginKey)
                     isInternalLaunchAtLoginUpdate = false
                 }
             }
@@ -176,58 +178,63 @@ final class AppSettings: ObservableObject {
     private var isInternalLaunchAtLoginUpdate = false
     private var launchAtLoginApplyTask: Task<Void, Never>?
 
-    init() {
+    convenience init() {
         // Before any read below: a renamed bundle id starts with an empty preferences domain.
-        SettingsIdentityMigration.migrate(keys: Self.persistedKeys, to: UserDefaultsStore.standard)
+        let preferences = UserDefaultsStore.standard
+        SettingsIdentityMigration.migrate(keys: Self.persistedKeys, to: preferences)
+        self.init(preferences: preferences)
+    }
 
-        let path = UserDefaults.standard.string(forKey: Self.userDefaultsKey) ?? ""
+    init(preferences: SettingsStore) {
+        self.preferences = preferences
+
+        let path = preferences.string(forKey: Self.userDefaultsKey) ?? ""
         notesFolderPath = path
-        folderState = path.isEmpty && UserDefaults.standard.data(forKey: Self.bookmarkKey) == nil ? .unconfigured : .opening
+        folderState = path.isEmpty && preferences.data(forKey: Self.bookmarkKey) == nil ? .unconfigured : .opening
 
-        if let stored = UserDefaults.standard.array(forKey: Self.themeColorKey) as? [Double],
+        if let stored = preferences.object(forKey: Self.themeColorKey) as? [Double],
            let color = Self.decodeColor(stored) {
             themeColor = color
         } else {
             themeColor = NSColor(calibratedRed: 0.17, green: 0.16, blue: 0.09, alpha: 1.0)
         }
 
-        let storedSize = UserDefaults.standard.double(forKey: Self.fontSizeKey)
+        let storedSize = (preferences.object(forKey: Self.fontSizeKey) as? NSNumber)?.doubleValue ?? 0
         fontSize = storedSize >= 10 ? storedSize : 14.0
 
-        if let rawFamily = UserDefaults.standard.string(forKey: Self.fontFamilyKey),
+        if let rawFamily = preferences.string(forKey: Self.fontFamilyKey),
            let family = AppFontFamily(rawValue: rawFamily) {
             fontFamily = family
         } else {
             fontFamily = .monospaced
         }
 
-        if UserDefaults.standard.object(forKey: Self.backgroundOpacityKey) != nil {
-            let op = UserDefaults.standard.double(forKey: Self.backgroundOpacityKey)
+        if let op = (preferences.object(forKey: Self.backgroundOpacityKey) as? NSNumber)?.doubleValue {
             backgroundOpacity = min(1.0, max(0.0, op))
         } else {
             backgroundOpacity = 0.35
         }
 
-        if let rawBlur = UserDefaults.standard.string(forKey: Self.blurMaterialKey),
+        if let rawBlur = preferences.string(forKey: Self.blurMaterialKey),
            let material = BlurMaterial(rawValue: rawBlur) {
             blurMaterial = material
         } else {
             blurMaterial = .popover
         }
 
-        let storedWidth = UserDefaults.standard.double(forKey: Self.windowWidthKey)
+        let storedWidth = (preferences.object(forKey: Self.windowWidthKey) as? NSNumber)?.doubleValue ?? 0
         windowWidth = storedWidth >= 400 ? storedWidth : 720.0
 
-        let storedHeight = UserDefaults.standard.double(forKey: Self.windowHeightKey)
+        let storedHeight = (preferences.object(forKey: Self.windowHeightKey) as? NSNumber)?.doubleValue ?? 0
         windowHeight = storedHeight >= 260 ? storedHeight : 420.0
 
-        quickAccessKey = UserDefaults.standard.string(forKey: Self.quickAccessKeyName)
+        quickAccessKey = preferences.string(forKey: Self.quickAccessKeyName)
             .flatMap(QuickAccessKey.init(rawValue:)) ?? .controlOptionN
-        launchAtLoginEnabled = UserDefaults.standard.object(forKey: Self.launchAtLoginKey) as? Bool ?? false
+        launchAtLoginEnabled = preferences.object(forKey: Self.launchAtLoginKey) as? Bool ?? false
     }
 
     var hasFolderSelection: Bool {
-        !notesFolderPath.isEmpty || UserDefaults.standard.data(forKey: Self.bookmarkKey) != nil
+        !notesFolderPath.isEmpty || preferences.data(forKey: Self.bookmarkKey) != nil
     }
 
     var isFolderReady: Bool {
@@ -274,19 +281,19 @@ final class AppSettings: ObservableObject {
 
             guard let self else { return }
             // Persist the choice immediately, before the system has answered the bookmark request.
-            UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
+            self.preferences.set(nil, forKey: Self.bookmarkKey)
             self.notesFolderPath = url.path
             self.folderRetryHandler?(url)
         }
     }
 
     func folderSelection(picked: URL?) -> FolderSelection {
-        FolderSelection(path: notesFolderPath, bookmark: UserDefaults.standard.data(forKey: Self.bookmarkKey), picked: picked)
+        FolderSelection(path: notesFolderPath, bookmark: preferences.data(forKey: Self.bookmarkKey), picked: picked)
     }
 
     func didOpen(_ folder: OpenedFolder) {
         if let data = folder.updatedBookmark {
-            UserDefaults.standard.set(data, forKey: Self.bookmarkKey)
+            preferences.set(data, forKey: Self.bookmarkKey)
         }
         notesFolderPath = folder.store.folderURL.path
         folderState = .available
@@ -315,7 +322,7 @@ final class AppSettings: ObservableObject {
                 await presentLaunchAtLoginError(error)
                 isInternalLaunchAtLoginUpdate = true
                 launchAtLoginEnabled = LaunchAtLoginManager.isEnabled
-                UserDefaults.standard.set(launchAtLoginEnabled, forKey: Self.launchAtLoginKey)
+                preferences.set(launchAtLoginEnabled, forKey: Self.launchAtLoginKey)
                 isInternalLaunchAtLoginUpdate = false
             }
         }

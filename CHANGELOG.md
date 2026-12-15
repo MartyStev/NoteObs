@@ -2,6 +2,17 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match `CFBundleShortVersionString`.
 
+## [1.0] — 2026-12-15
+
+### Added
+- Four native UI scenarios exercise the editor, keyboard navigation, search, version restoration and conflict decisions. A regression check covers preference persistence without touching the user's settings.
+- GitHub Actions runs the regression and UI suites on pull requests and pushes to main. Version tags and manual runs also produce distribution artifacts.
+- The release script supports Developer ID signing and optional notarization with a local Keychain profile.
+
+### Changed
+- One universal build runs on Apple silicon and Intel. The signed bundle includes the license, the DMG includes an Applications shortcut, and both archives ship with SHA-256 checksums.
+- Distribution files are staged until the release binary, code signature and archives pass verification.
+
 ## [0.9] — 2026-12-15
 
 ### Added

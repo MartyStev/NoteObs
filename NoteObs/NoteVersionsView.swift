@@ -60,6 +60,7 @@ struct NoteVersionsView: View {
                             busy = false
                         }
                     }
+                    .controlIdentifier("conflict.keepFile")
                     Button("Оставить мою версию") {
                         if model.keepLocal(conflict, index: index) { close() }
                     }
@@ -91,6 +92,7 @@ struct NoteVersionsView: View {
                         Button("Восстановить") {
                             if model.restore(selected, index: index, session: session) { close() }
                         }
+                        .controlIdentifier("history.restore")
                         .disabled(!model.canRestore(index: index, session: session)
                                   || selected.text.utf8.elementsEqual(model.slots[index].text.utf8))
                     }

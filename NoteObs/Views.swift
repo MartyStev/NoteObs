@@ -259,6 +259,7 @@ struct SlotSelectorView: View {
                 .buttonStyle(.plain)
                 .help("Заметка \(slot.id + 1) (⌘\(slot.id + 1))")
                 .accessibilityLabel("Заметка \(slot.id + 1)")
+                .controlIdentifier("note.\(slot.id + 1)")
                 .accessibilityValue(hasContent ? "есть текст" : "пустая")
                 .accessibilityAddTraits(isActive ? .isSelected : [])
             }
@@ -1132,3 +1133,12 @@ struct ResizeCornerHandle: View {
 }
 
 
+
+extension View {
+    func controlIdentifier(_ id: String) -> some View {
+        accessibilityIdentifier(id)
+            #if NOTEOBS_UI_TESTS
+            .background(ControlMarker(id: id))
+            #endif
+    }
+}
