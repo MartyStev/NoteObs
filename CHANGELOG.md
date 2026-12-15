@@ -2,6 +2,14 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match `CFBundleShortVersionString`.
 
+## [0.8] — 2026-12-15
+
+### Added
+- A global shortcut shows or hides the panel or detached window. The default is `⌃⌥N`. Settings offers two alternatives and an off switch.
+- Search all seven notes with `⌘F`, including pending edits. Use Return and Shift+Return to move between matches or Escape to resume editing.
+- NoteObs remembers the cursor in each note across switches and restarts, separately for each folder.
+- Eight regression checks cover search, keyboard shortcuts, cursor persistence and folder isolation.
+
 ## [0.7] — 2026-12-15
 
 ### Fixed

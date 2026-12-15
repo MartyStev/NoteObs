@@ -20,7 +20,7 @@ extension Notification.Name {
 @MainActor
 final class AppContainer {
     static let shared = AppContainer()
-    let viewModel = NotesViewModel()
+    let viewModel = NotesViewModel(cursorPreferences: UserDefaultsStore.standard)
     let settings = AppSettings()
     let windowState = WindowState()
 
@@ -49,7 +49,7 @@ final class AppContainer {
             self?.configureFileStore(picked: picked)
         }
 
-        shortcuts.start(viewModel: viewModel)
+        shortcuts.start(viewModel: viewModel, settings: settings)
         configureFileStore()
 
         // Text a previous session could not write is the user's call, not ours: ask, never merge
@@ -297,6 +297,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return window === self.window || window === self.popover.contentViewController?.view.window
         }
 
+        container.settings.$quickAccessKey
+            .removeDuplicates()
+            .sink { [weak self] key in
+                guard let self else { return }
+                let registered = GlobalShortcut.shared.configure(key) { [weak self] in
+                    self?.toggleQuickAccess()
+                }
+                self.container.settings.quickAccessUnavailable = !registered
+            }
+            .store(in: &cancellables)
+
         Publishers.CombineLatest(container.settings.$windowWidth, container.settings.$windowHeight)
             .removeDuplicates { $0 == $1 }
             .sink { [weak self] width, height in
@@ -400,7 +411,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func selectSlotFromMenu(_ sender: NSMenuItem) {
         container.viewModel.select(index: sender.tag)
-        if !popover.isShown && !container.windowState.isDetached {
+        if container.windowState.isDetached {
+            showWindow()
+        } else if !popover.isShown {
             togglePopover(nil)
         }
     }
@@ -413,9 +426,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.terminate(nil)
     }
 
+    private func toggleQuickAccess() {
+        guard NSApp.modalWindow == nil, !NSApp.windows.contains(where: { $0 is NSOpenPanel && $0.isVisible }) else {
+            NSApp.bringToFront()
+            return
+        }
+        if container.windowState.isDetached, window?.isKeyWindow == true {
+            closeWindow()
+            return
+        }
+        if !container.windowState.isDetached, popover.isShown {
+            popover.performClose(nil)
+            return
+        }
+        NSApp.bringToFront()
+        togglePopover(nil)
+        if container.windowState.isDetached {
+            window?.makeKeyAndOrderFront(nil)
+        } else {
+            popover.contentViewController?.view.window?.makeKey()
+        }
+    }
+
     @objc private func togglePopover(_ sender: AnyObject?) {
         if container.windowState.isDetached {
-            refreshFromDiskSoon()
             showWindow()
             return
         }
@@ -425,6 +459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             refreshFromDiskSoon()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            container.viewModel.requestFocus()
         }
     }
 
@@ -502,6 +537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         applyPin(container.windowState.isPinned)
         windowController?.showWindow(nil)
         NSApp.bringToFront()
+        container.viewModel.requestFocus()
     }
 
     private func closeWindow() {
@@ -514,7 +550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 rootView: SettingsView(settings: container.settings)
             )
             let newWindow = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 440, height: 380),
+                contentRect: NSRect(origin: .zero, size: hosting.view.fittingSize),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
@@ -539,6 +575,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        GlobalShortcut.shared.stop()
         // Mirrors land first: the write below is the one that can stall on an unreachable folder,
         // and the text has to be safe before it does.
         container.viewModel.settleRecoveryForTermination()

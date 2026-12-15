@@ -33,6 +33,9 @@ NoteObs has no server, no cloud and no account of its own. Your notes are the fi
 ## Features
 
 - Seven notes, each with its own color. The menu bar icon opens a panel, which can also be detached into a window and pinned above other windows.
+- Press `⌃⌥N` from any app to show or hide NoteObs. Choose another preset or turn the shortcut off in Settings → Система. If another app already uses the shortcut, NoteObs shows a warning there.
+- Click the magnifying glass or press `⌘F` to search all seven notes, including unsaved edits. Search ignores case, starts at the current note and wraps around. The counter shows your position among all matches.
+- Each note remembers its insertion point across switches and restarts. Only cursor offsets are saved in local preferences, grouped by folder.
 - Markdown text with clickable links (`https://`, `mailto:`, `obsidian://`) and checkboxes (`- [ ]` / `- [x]`).
 - Font family and size, panel color and opacity, blur style, window size, launch at login.
 - Right-click the icon for the list of notes, "Open folder in Finder", "Settings…" and "Quit NoteObs".
@@ -43,12 +46,16 @@ The interface language is Russian.
 
 | Shortcut | Action |
 |---|---|
+| `⌃⌥N` | Show or hide NoteObs from any app (default) |
+| `⌘F` | Search all seven notes |
+| `Return` / `⇧Return` or `⌘G` / `⇧⌘G` | Next / previous match while searching |
+| `Esc` | Close search and return to the editor at the match |
 | `⌘1` … `⌘7` | Jump to note 1–7 |
 | `⌘⌥←` / `⌘⌥→` | Previous / next note |
 | `⌘⇧C` | Toggle the checkbox on the current line (works on any keyboard layout) |
 | `⌘←` / `⌘→` | Start / end of line, as in any editor |
 
-The note shortcuts only act inside the NoteObs panel and window, not in Settings or dialogs.
+Only the show/hide shortcut is global. The other shortcuts work inside the NoteObs panel and window.
 
 ## How notes are stored, and why they don't get lost
 
@@ -99,6 +106,8 @@ make icon          # redraw the icon, Assets/AppIcon.icns
 | `AppSettings.swift`, `SettingsMigration.swift` | Settings, and carrying them over from earlier bundle identifiers |
 | `Views.swift`, `MarkdownStyling.swift`, `Checklist.swift` | UI, link styling, checkboxes |
 | `NoteShortcuts.swift` | Keyboard shortcuts |
+| `GlobalShortcut.swift` | System-wide hot key registration and cleanup |
+| `NoteNavigation.swift` | Background search and per-folder cursor positions |
 | `Verification.swift` | The verification scenarios (`make verify`) |
 | `Tests/NoteObsTests` | A thin wrapper that shows the same scenarios in Xcode's test navigator |
 | `Tools/make-icon.swift` | The icon: the Big Dipper, one star per note, each in its note's color |

@@ -9,7 +9,12 @@ final class WindowState: ObservableObject {
 
 @MainActor
 final class NotesViewModel: ObservableObject {
-    @Published var selectedIndex: Int = 0
+    @Published private(set) var selectedIndex: Int = 0
+    @Published private(set) var search: NoteSearch?
+    @Published private(set) var focusRevision = 0
+    private(set) var searchTask: Task<Void, Never>?
+    private let cursors: CursorPositions
+    private(set) var editorSession = UUID()
     @Published var slots: [NoteSlot]
 
     /// Text that is typed but not on disk yet. Shown as a non-blocking hint instead of an alert.
@@ -53,10 +58,12 @@ final class NotesViewModel: ObservableObject {
     /// its own throwaway copies — the regression checks do — never reaches the user's real one.
     /// Attaching a folder narrows this to the mirrors that folder owes.
     init(
+        cursorPreferences: SettingsStore? = nil,
         recoveryBase: URL = RecoveryStore.defaultDirectoryURL(),
         readTimeout: UInt64 = 5_000_000_000,
         writeStallTimeout: UInt64 = 5_000_000_000
     ) {
+        self.cursors = CursorPositions(preferences: cursorPreferences)
         self.folderSession = FolderSession(readTimeout: readTimeout)
         self.writeStallTimeout = writeStallTimeout
         let colors: [NSColor] = [
@@ -81,11 +88,19 @@ final class NotesViewModel: ObservableObject {
     }
 
     deinit {
+        searchTask?.cancel()
         externalChangeMonitor?.stop()
     }
 
     func select(index: Int) {
-        guard slots.indices.contains(index), index != selectedIndex else { return }
+        guard slots.indices.contains(index) else { return }
+        closeSearch()
+        switchSlot(to: index)
+    }
+
+    private func switchSlot(to index: Int) {
+        guard index != selectedIndex else { return }
+        cursors.persist()
         saves?.flushDebounces()
         selectedIndex = index
     }
@@ -93,14 +108,66 @@ final class NotesViewModel: ObservableObject {
     func moveSelection(delta: Int) {
         let count = slots.count
         guard count > 0 else { return }
-        let next = (selectedIndex + delta + count) % count
-        guard next != selectedIndex else { return }
-        saves?.flushDebounces()
-        selectedIndex = next
+        select(index: (selectedIndex + delta + count) % count)
+    }
+
+    func rememberCursor(_ location: Int, slot: Int, session: UUID) {
+        guard session == editorSession, slot == selectedIndex, search == nil else { return }
+        cursors.remember(location, slot: slot)
+    }
+
+    func editorSelection() -> NSRange {
+        if let match = search?.current, match.slot == selectedIndex { return match.range }
+        return cursors.insertionPoint(slot: selectedIndex, text: slots[selectedIndex].text)
+    }
+
+    func requestFocus() { focusRevision &+= 1 }
+
+    func showSearch() {
+        if search == nil { search = NoteSearch() }
+        requestFocus()
+    }
+
+    func closeSearch() {
+        guard let search else { return }
+        searchTask?.cancel()
+        searchTask = nil
+        if let match = search.current {
+            cursors.remember(match.range.location, slot: match.slot)
+        }
+        self.search = nil
+        requestFocus()
+    }
+
+    func updateSearch(_ query: String) {
+        guard search != nil else { return }
+        searchTask?.cancel()
+        search = NoteSearch(query: query)
+        guard !query.isEmpty else {
+            searchTask = nil
+            return
+        }
+        let texts = slots.map(\.text)
+        searchTask = Task { [weak self] in
+            let matches = await NoteSearch.find(query, in: texts)
+            guard !Task.isCancelled, let self else { return }
+            let result = NoteSearch(query: query, matches: matches, startingAt: self.selectedIndex)
+            self.searchTask = nil
+            self.search = result
+            if let match = result.current { self.switchSlot(to: match.slot) }
+        }
+    }
+
+    func stepSearch(backwards: Bool) {
+        guard var result = search, !result.matches.isEmpty else { return }
+        result.step(backwards: backwards)
+        search = result
+        if let match = result.current { switchSlot(to: match.slot) }
     }
 
     func updateText(_ text: String) {
         guard slots.indices.contains(selectedIndex) else { return }
+        closeSearch()
         let index = selectedIndex
         slots[index].text = text
         scheduleSave(text: text, index: index)
@@ -151,7 +218,10 @@ final class NotesViewModel: ObservableObject {
         // owed to this folder would write them into it. A detach forgets the claim, so the folder's
         // own content wins when it comes back.
         let resuming = contentFolderKey == folderKey && attachedPath == folderKey
+        closeSearch()
         if attachedPath != folderKey {
+            cursors.useFolder(folderKey)
+            editorSession = UUID()
             // Even a folder that never answered can own typed text. Clear it before switching
             // mirror scopes. A retry of that same folder keeps its active draft.
             for index in slots.indices { slots[index].text = "" }
@@ -243,6 +313,7 @@ final class NotesViewModel: ObservableObject {
             }
         }
         recoveryOffers = offers
+        if let search { updateSearch(search.query) }
 
         externalChangeMonitor?.stop()
         let expectedToken = fileStoreToken
@@ -263,6 +334,7 @@ final class NotesViewModel: ObservableObject {
         guard recoveryOffers.contains(offer), let files = offeredFiles.removeValue(forKey: offer.index) else { return }
         recoveryOffers.removeAll { $0.index == offer.index }
         slots[offer.index].text = offer.text
+        if let search { updateSearch(search.query) }
         scheduleSave(text: offer.text, index: offer.index, immediately: true, replacing: files)
     }
 
@@ -285,6 +357,9 @@ final class NotesViewModel: ObservableObject {
 
     /// Forgets the folder for good: on an explicit folder change the in-memory state is stale.
     func detachFileStore() {
+        closeSearch()
+        cursors.useFolder(nil)
+        editorSession = UUID()
         suspendFileStore()
         attachedPath = nil
         contentFolderKey = nil
@@ -343,10 +418,12 @@ final class NotesViewModel: ObservableObject {
     /// Lands every queued mirror. Called before the synchronous write on termination: that write
     /// can stall forever on an unreachable folder, and the text has to be safe before it does.
     func settleRecoveryForTermination() {
+        cursors.persist()
         recovery.settle()
     }
 
     private func applyDiskSnapshot(_ reads: [SlotRead], to indices: Set<Int>) {
+        var changed = false
         for index in slots.indices where indices.contains(index) {
             // Missing and unreadable files are left alone: neither is evidence the note changed.
             guard let diskText = reads[index].text else { continue }
@@ -359,6 +436,8 @@ final class NotesViewModel: ObservableObject {
 
             syncedTexts[index] = diskText
             slots[index].text = diskText
+            changed = true
         }
+        if changed, let search { updateSearch(search.query) }
     }
 }

@@ -25,6 +25,8 @@
 		B10000000000000000000005 /* SettingsMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000005 /* SettingsMigration.swift */; };
 		B10000000000000000000006 /* Verification.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000006 /* Verification.swift */; };
 		B10000000000000000000007 /* Checklist.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000007 /* Checklist.swift */; };
+		B1000000000000000000000C /* NoteNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000000000000000000000C /* NoteNavigation.swift */; };
+		B1000000000000000000000B /* GlobalShortcut.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000000000000000000000B /* GlobalShortcut.swift */; };
 		B1000000000000000000000A /* SaveCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000000000000000000000A /* SaveCoordinator.swift */; };
 		B10000000000000000000009 /* FolderSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000009 /* FolderSession.swift */; };
 		B10000000000000000000008 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000008 /* AppIcon.icns */; };
@@ -51,6 +53,8 @@
 		B20000000000000000000005 /* SettingsMigration.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SettingsMigration.swift; sourceTree = "<group>"; };
 		B20000000000000000000006 /* Verification.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Verification.swift; sourceTree = "<group>"; };
 		B20000000000000000000007 /* Checklist.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Checklist.swift; sourceTree = "<group>"; };
+		B2000000000000000000000C /* NoteNavigation.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NoteNavigation.swift; sourceTree = "<group>"; };
+		B2000000000000000000000B /* GlobalShortcut.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GlobalShortcut.swift; sourceTree = "<group>"; };
 		B2000000000000000000000A /* SaveCoordinator.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SaveCoordinator.swift; sourceTree = "<group>"; };
 		B20000000000000000000009 /* FolderSession.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = FolderSession.swift; sourceTree = "<group>"; };
 		B20000000000000000000008 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = Assets/AppIcon.icns; sourceTree = "<group>"; };
@@ -110,6 +114,8 @@
 				2A3B4C5D6E7F8091A2B3C4D5 /* LaunchAtLoginManager.swift */,
 				77126D84BE2A15D6C6250CC9 /* Views.swift */,
 				B20000000000000000000007 /* Checklist.swift */,
+				B2000000000000000000000C /* NoteNavigation.swift */,
+				B2000000000000000000000B /* GlobalShortcut.swift */,
 				B2000000000000000000000A /* SaveCoordinator.swift */,
 				B20000000000000000000009 /* FolderSession.swift */,
 				B20000000000000000000001 /* MarkdownStyling.swift */,
@@ -200,6 +206,8 @@
 				1C4D7A2B3E6F8A9C0D1E2F3A /* LaunchAtLoginManager.swift in Sources */,
 				E01360F890437A1BA8B5F236 /* Views.swift in Sources */,
 				B10000000000000000000007 /* Checklist.swift in Sources */,
+				B1000000000000000000000C /* NoteNavigation.swift in Sources */,
+				B1000000000000000000000B /* GlobalShortcut.swift in Sources */,
 				B1000000000000000000000A /* SaveCoordinator.swift in Sources */,
 				B10000000000000000000009 /* FolderSession.swift in Sources */,
 				B10000000000000000000001 /* MarkdownStyling.swift in Sources */,
@@ -238,7 +246,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = NoteObs/Info.plist;
@@ -247,7 +255,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 0.7;
+				MARKETING_VERSION = 0.8;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.martystev.noteobs;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -259,7 +267,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = NoteObs/Info.plist;
@@ -268,7 +276,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 0.7;
+				MARKETING_VERSION = 0.8;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.martystev.noteobs;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;

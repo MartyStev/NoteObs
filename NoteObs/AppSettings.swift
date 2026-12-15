@@ -127,6 +127,11 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    @Published var quickAccessKey: QuickAccessKey {
+        didSet { UserDefaults.standard.set(quickAccessKey.rawValue, forKey: Self.quickAccessKeyName) }
+    }
+    @Published var quickAccessUnavailable = false
+
     @Published var launchAtLoginEnabled: Bool {
         didSet {
             guard !isInternalLaunchAtLoginUpdate else { return }
@@ -153,6 +158,7 @@ final class AppSettings: ObservableObject {
     static let userDefaultsKey = "notesFolderPath"
     static let bookmarkKey = "notesFolderBookmark"
     static let themeColorKey = "themeColorRGBA"
+    static let quickAccessKeyName = "quickAccessKey"
     static let launchAtLoginKey = "launchAtLoginEnabled"
     static let fontSizeKey = "editorFontSize"
     static let fontFamilyKey = "editorFontFamily"
@@ -163,7 +169,7 @@ final class AppSettings: ObservableObject {
 
     /// Everything the app saves about itself, as opposed to the AppKit window positions it also owns.
     static let persistedKeys = [
-        userDefaultsKey, bookmarkKey, themeColorKey, launchAtLoginKey, fontSizeKey, fontFamilyKey,
+        userDefaultsKey, bookmarkKey, themeColorKey, quickAccessKeyName, launchAtLoginKey, fontSizeKey, fontFamilyKey,
         backgroundOpacityKey, blurMaterialKey, windowWidthKey, windowHeightKey
     ]
 
@@ -215,6 +221,8 @@ final class AppSettings: ObservableObject {
         let storedHeight = UserDefaults.standard.double(forKey: Self.windowHeightKey)
         windowHeight = storedHeight >= 260 ? storedHeight : 420.0
 
+        quickAccessKey = UserDefaults.standard.string(forKey: Self.quickAccessKeyName)
+            .flatMap(QuickAccessKey.init(rawValue:)) ?? .controlOptionN
         launchAtLoginEnabled = UserDefaults.standard.object(forKey: Self.launchAtLoginKey) as? Bool ?? false
     }
 

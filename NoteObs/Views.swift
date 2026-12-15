@@ -106,6 +106,8 @@ struct ContentView: View {
                         .padding(.top, 6)
                         .padding(.horizontal, 10)
 
+                        NoteSearchBar(viewModel: viewModel, theme: theme)
+
                         if !settings.isFolderReady {
                             FolderNoticeView(settings: settings, textColor: theme.textColor)
                                 .padding(.horizontal, 10)
@@ -179,9 +181,16 @@ struct HeaderBarView: View {
                 WindowActionsView(windowState: windowState, theme: theme)
             }
 
-            HStack {
+            HStack(spacing: 4) {
+                HeaderIconButton(
+                    systemName: viewModel.search == nil ? "magnifyingglass" : "magnifyingglass.circle.fill",
+                    tooltip: "Поиск по всем заметкам (⌘F)",
+                    theme: theme,
+                    action: { viewModel.showSearch() }
+                )
                 if viewModel.isSaveFailing {
-                    Label("не сохраняется", systemImage: "exclamationmark.arrow.circlepath")
+                    Label("не сохранено", systemImage: "exclamationmark.arrow.circlepath")
+                        .lineLimit(1)
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .help("Текст ещё не записан в папку с заметками. Он сохранён отдельно и будет записан, когда папка ответит.")
@@ -306,24 +315,74 @@ struct HeaderIconButton: View {
 
 // MARK: - Editor Subviews
 
+struct NoteSearchBar: View {
+    @ObservedObject var viewModel: NotesViewModel
+    let theme: NoteTheme
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        if let search = viewModel.search {
+            HStack(spacing: 4) {
+                TextField("Поиск по всем заметкам", text: Binding(
+                    get: { viewModel.search?.query ?? "" },
+                    set: { viewModel.updateSearch($0) }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .focused($focused)
+                .accessibilityLabel("Поиск по всем заметкам")
+                .onAppear { focused = true }
+                .onChange(of: viewModel.focusRevision) { _ in focused = true }
+
+                if !search.query.isEmpty {
+                    Text(status(search))
+                        .monospacedDigit()
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                        .fixedSize()
+                }
+
+                ForEach([true, false], id: \.self) { backwards in
+                    HeaderIconButton(
+                        systemName: backwards ? "chevron.up" : "chevron.down",
+                        tooltip: backwards ? "Предыдущее (⇧↩)" : "Следующее (↩)",
+                        theme: theme,
+                        disabled: search.matches.isEmpty
+                    ) {
+                        viewModel.stepSearch(backwards: backwards)
+                        focused = true
+                    }
+                }
+                HeaderIconButton(systemName: "xmark", tooltip: "Закрыть поиск (Esc)", theme: theme) {
+                    viewModel.closeSearch()
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+    }
+
+    private func status(_ search: NoteSearch) -> String {
+        if viewModel.searchTask != nil { return "Ищем…" }
+        if search.matches.isEmpty { return "Нет совпадений" }
+        return "\(search.position + 1) из \(search.matches.count)"
+    }
+}
+
 struct NoteEditorView: View {
     @ObservedObject var viewModel: NotesViewModel
     @ObservedObject var settings: AppSettings
     let theme: NoteTheme
 
-    private var currentText: String {
-        guard viewModel.slots.indices.contains(viewModel.selectedIndex) else { return "" }
-        return viewModel.slots[viewModel.selectedIndex].text
-    }
-
     var body: some View {
         let isDark = theme.baseNSColor.isDarkTheme
 
         MarkdownTextView(
-            text: Binding(
-                get: { currentText },
-                set: { viewModel.updateText($0) }
-            ),
+            viewModel: viewModel,
+            slot: viewModel.selectedIndex,
+            session: viewModel.editorSession,
+            text: viewModel.slots[viewModel.selectedIndex].text,
+            match: viewModel.search?.current,
+            focusRevision: viewModel.focusRevision,
             theme: theme,
             font: settings.fontFamily.nsFont(size: CGFloat(settings.fontSize))
         )
@@ -366,7 +425,12 @@ final class CustomScrollView: NSScrollView {
 }
 
 struct MarkdownTextView: NSViewRepresentable {
-    @Binding var text: String
+    let viewModel: NotesViewModel
+    let slot: Int
+    let session: UUID
+    let text: String
+    let match: NoteSearch.Match?
+    let focusRevision: Int
     let theme: NoteTheme
     let font: NSFont
 
@@ -415,28 +479,45 @@ struct MarkdownTextView: NSViewRepresentable {
             coordinator?.toggleCurrentLineCheckbox()
         }
 
+        textView.onEditorClick = { [weak viewModel] in viewModel?.closeSearch() }
         context.coordinator.textView = textView
         context.coordinator.applyMarkdownStyling(to: textView)
 
         scrollView.documentView = textView
+        context.coordinator.restoreSelection(in: textView)
         return scrollView
     }
 
     func updateNSView(_ nsView: CustomScrollView, context: Context) {
         guard let textView = nsView.documentView as? NSTextViewCustom else { return }
-        context.coordinator.parent = self
+        let coordinator = context.coordinator
+        let previous = coordinator.parent
+        let switching = previous.slot != slot || previous.session != session
+        if textView.hasMarkedText() {
+            if !switching { return }
+            textView.unmarkText()
+        }
+        coordinator.parent = self
+        coordinator.isApplying = true
+        defer { coordinator.isApplying = false }
 
-        // Rewriting the buffer under an active input-method composition drops the pending
-        // characters, so leave the text alone until the composition settles.
-        if textView.string != text, !textView.hasMarkedText() {
-            let newLength = (text as NSString).length
-            let selectedRanges = Self.clamp(textView.selectedRanges, toLength: newLength)
-            textView.string = text
-            textView.selectedRanges = selectedRanges
-            // The buffer now holds another note, or the folder's newer copy. Undo steps recorded
-            // against the old text would replay at offsets that mean something else here.
+        let replaced = textView.string != text
+        if replaced || switching {
+            if replaced { textView.string = text }
+            // Two different notes may have identical text. Their undo history is still separate.
             textView.undoManager?.removeAllActions()
-            context.coordinator.applyMarkdownStyling(to: textView, forcingFullPass: true)
+            coordinator.applyMarkdownStyling(to: textView, forcingFullPass: true)
+        }
+        let refocus = focusRevision != previous.focusRevision && viewModel.search == nil
+        if switching || replaced || match != previous.match || refocus {
+            coordinator.restoreSelection(in: textView)
+        }
+        if refocus || (switching && viewModel.search == nil) {
+            DispatchQueue.main.async { [weak textView, weak viewModel] in
+                guard let textView, let window = textView.window, window.isVisible,
+                      viewModel?.search == nil else { return }
+                window.makeFirstResponder(textView)
+            }
         }
 
         // These run on every keystroke, and setting the font re-attributes the whole document, so
@@ -455,15 +536,6 @@ struct MarkdownTextView: NSViewRepresentable {
         }
     }
 
-    private static func clamp(_ selectedRanges: [Any], toLength length: Int) -> [NSValue] {
-        let clamped = selectedRanges.compactMap { value -> NSValue? in
-            guard let range = (value as? NSValue)?.rangeValue else { return nil }
-            let location = min(max(0, range.location), length)
-            return NSValue(range: NSRange(location: location, length: min(range.length, length - location)))
-        }
-        return clamped.isEmpty ? [NSValue(range: NSRange(location: length, length: 0))] : clamped
-    }
-
     @MainActor
     class Coordinator: NSObject, NSTextViewDelegate {
         var parent: MarkdownTextView
@@ -474,12 +546,29 @@ struct MarkdownTextView: NSViewRepresentable {
             self.parent = parent
         }
 
+        var isApplying = false
+
+        func restoreSelection(in textView: NSTextViewCustom) {
+            let range = parent.viewModel.editorSelection()
+            guard NSMaxRange(range) <= (textView.string as NSString).length else { return }
+            textView.setSelectedRange(range)
+            textView.scrollRangeToVisible(range)
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard !isApplying, let textView, !textView.hasMarkedText(),
+                  textView.window?.isVisible == true, textView.window?.firstResponder === textView else { return }
+            parent.viewModel.rememberCursor(textView.selectedRange().location, slot: parent.slot, session: parent.session)
+        }
+
         func textDidChange(_ notification: Notification) {
-            guard let textView = notification.object as? NSTextViewCustom else { return }
+            guard !isApplying, let textView = notification.object as? NSTextViewCustom,
+                  parent.slot == parent.viewModel.selectedIndex, parent.session == parent.viewModel.editorSession else { return }
             let newText = textView.string
-            if parent.text != newText {
-                parent.text = newText
+            if parent.viewModel.slots[parent.slot].text != newText {
+                parent.viewModel.updateText(newText)
             }
+            textViewDidChangeSelection(notification)
             applyMarkdownStyling(to: textView)
         }
 
@@ -534,6 +623,7 @@ struct MarkdownTextView: NSViewRepresentable {
 }
 
 final class NSTextViewCustom: NSTextView {
+    var onEditorClick: (() -> Void)?
     var onToggleCheckboxShortcut: (() -> Void)?
 
     private static let keyCodeC: UInt16 = 8
@@ -550,6 +640,8 @@ final class NSTextViewCustom: NSTextView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        onEditorClick?()
+        window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
         let charIndex = characterIndexForInsertion(at: point)
         let hitIndex = characterIndex(under: point)
@@ -744,6 +836,13 @@ struct SettingsView: View {
     @ObservedObject var settings: AppSettings
 
     var body: some View {
+        ScrollView {
+            cards
+        }
+        .frame(width: 440, height: min(660, (NSScreen.main?.visibleFrame.height ?? 750) - 80))
+    }
+
+    private var cards: some View {
         VStack(spacing: 14) {
             // Folder Section
             SettingsCardView(title: "Папка с заметками", icon: "folder.fill") {
@@ -895,12 +994,25 @@ struct SettingsView: View {
 
             // System Section
             SettingsCardView(title: "Система", icon: "gearshape.fill") {
+                Picker("Показать или скрыть заметки", selection: $settings.quickAccessKey) {
+                    ForEach(QuickAccessKey.allCases) { key in
+                        Text(key.title).tag(key)
+                    }
+                }
+                .font(.system(size: 12))
+                .pickerStyle(.menu)
+                if settings.quickAccessUnavailable {
+                    Text("Не удалось назначить сочетание. Возможно, оно уже занято. Выберите другое.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Toggle("Запускать при входе в систему", isOn: $settings.launchAtLoginEnabled)
                     .font(.system(size: 12))
             }
         }
         .padding(16)
-        .frame(width: 440)
+        .frame(maxWidth: .infinity)
     }
 }
 

@@ -1,10 +1,13 @@
 import AppKit
-import SwiftUI
 
 enum CapturedKey: Equatable {
     case left
     case right
     case slot(Int)
+    case find
+    case nextMatch
+    case previousMatch
+    case dismissFind
 
     private static let leftArrow: UInt16 = 123
     private static let rightArrow: UInt16 = 124
@@ -16,9 +19,20 @@ enum CapturedKey: Equatable {
     /// The app's note shortcuts: Cmd+Option+Left/Right walks the notes, as it walks tabs in Safari,
     /// and Cmd+1…7 jumps to one. Cmd+Left/Right alone stays with the editor, which moves to the start
     /// or end of the line with it.
-    init?(event: NSEvent) {
+    init?(event: NSEvent, searching: Bool = false) {
         let chord = event.modifierFlags.intersection(Self.chordMask)
         switch event.keyCode {
+        case 3 where chord == .command: // F, including non-Latin layouts
+            self = .find
+        case 53 where searching && chord.isEmpty:
+            self = .dismissFind
+        case 5 where searching && chord == .command:
+            self = .nextMatch
+        case 5 where searching && chord == [.command, .shift]:
+            self = .previousMatch
+        case 36, 76:
+            guard searching, chord == .shift || chord.isEmpty else { return nil }
+            self = chord == .shift ? .previousMatch : .nextMatch
         case Self.leftArrow where chord == [.command, .option]:
             self = .left
         case Self.rightArrow where chord == [.command, .option]:
@@ -42,23 +56,27 @@ final class NoteShortcutMonitor {
     /// window exist; until then, and in every other window — settings, alerts — keys pass through.
     var isNotesWindow: (NSWindow?) -> Bool = { _ in false }
 
-    func start(viewModel: NotesViewModel) {
+    func start(viewModel: NotesViewModel, settings: AppSettings) {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self,
-                  NSApp.modalWindow == nil,
+                  settings.isEditorUsable, NSApp.modalWindow == nil,
                   self.isNotesWindow(event.window),
                   !Self.isComposingText(in: event.window),
-                  let key = CapturedKey(event: event) else { return event }
-            withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
-                switch key {
-                case .left:
-                    viewModel.moveSelection(delta: -1)
-                case .right:
-                    viewModel.moveSelection(delta: 1)
-                case .slot(let index):
-                    viewModel.select(index: index)
-                }
+                  let key = CapturedKey(event: event, searching: viewModel.search != nil) else { return event }
+            switch key {
+            case .find:
+                viewModel.showSearch()
+            case .nextMatch, .previousMatch:
+                viewModel.stepSearch(backwards: key == .previousMatch)
+            case .dismissFind:
+                viewModel.closeSearch()
+            case .left:
+                viewModel.moveSelection(delta: -1)
+            case .right:
+                viewModel.moveSelection(delta: 1)
+            case .slot(let index):
+                viewModel.select(index: index)
             }
             return nil
         }

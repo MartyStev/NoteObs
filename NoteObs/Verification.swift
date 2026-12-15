@@ -152,6 +152,14 @@ public enum NotesVerificationSuite {
             VerificationCase(name: "splitting a line restyles the half that moved") { try await testSplittingALineRestylesTheStrandedTail() },
             VerificationCase(name: "the stored bookmark decides which folder opens") { try await testFolderResolutionPrefersTheBookmark() },
             VerificationCase(name: "folder access is released with the handle that took it") { try await testFolderAccessIsReleasedWithTheStore() },
+            VerificationCase(name: "Unicode search covers all seven slots") { try await testFindUnicodeMatches() },
+            VerificationCase(name: "find moves between matches and wraps in both directions") { try await testSearchNavigation() },
+            VerificationCase(name: "search sees pending drafts and cancels stale queries") { try await testPendingSearchAndCancellation() },
+            VerificationCase(name: "search follows external edits") { try await testSearchRefresh() },
+            VerificationCase(name: "individual insertion points survive a restart") { try await testCursorPersistence() },
+            VerificationCase(name: "cursor positions are safe across folders and shorter notes") { try await testCursorIsolation() },
+            VerificationCase(name: "search shortcuts leave normal editing alone") { try await testSearchKeys() },
+            VerificationCase(name: "global quick access has distinct presets and an off switch") { try await testQuickAccessChoices() },
             VerificationCase(name: "the note shortcuts are recognised once") { try await testShortcutKeysMapToSlotMoves() },
             VerificationCase(name: "a legacy bookmark cannot override a newer path") { try await testFolderSelectionMigration() },
             VerificationCase(name: "an older timeout cannot suspend a healthy folder") { try await testOutdatedTimeout() },
@@ -1035,6 +1043,177 @@ public enum NotesVerificationSuite {
             "written again",
             "the folder opens again after the previous handle was released"
         )
+    }
+
+    static func testFindUnicodeMatches() async throws {
+        let texts = ["📍 Привет, ПРИВЕТ", "", "новый привет", "", "", "", "Привет!"]
+        let matches = await NoteSearch.find("привет", in: texts)
+        try vexpectEqual(matches.map(\.slot), [0, 0, 2, 6], "case-insensitive matches across all seven slots")
+        try vexpectEqual(matches.first?.range, NSRange(location: 3, length: 6), "TextKit offset after emoji")
+        for match in matches {
+            let found = (texts[match.slot] as NSString).substring(with: match.range)
+            try vexpectEqual(found.lowercased(), "привет", "the range selects exactly the matched word")
+        }
+        let literal = await NoteSearch.find("[x]", in: ["[x] x [ ]"])
+        try vexpectEqual(literal.map(\.range), [NSRange(location: 0, length: 3)], "checklist syntax is literal")
+        let empty = await NoteSearch.find("", in: texts)
+        try vexpect(empty.isEmpty, "empty query has no matches")
+    }
+
+    static func testSearchNavigation() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotesFileStore(url: root)
+        try store.saveSynchronously(text: "first hit", index: 0)
+        try store.saveSynchronously(text: "👋 hit hit", index: 6)
+        let model = NotesViewModel(recoveryBase: root.appendingPathComponent("recovery"))
+        await model.attachFileStore(store)
+        model.select(index: 6)
+        model.showSearch()
+        model.updateSearch("hit")
+        await model.searchTask?.value
+        try vexpectEqual(model.editorSelection(), NSRange(location: 3, length: 3), "starts in the current note")
+        model.stepSearch(backwards: false)
+        try vexpectEqual(model.editorSelection(), NSRange(location: 7, length: 3), "second hit in same note")
+        model.stepSearch(backwards: false)
+        try vexpectEqual(model.selectedIndex, 0, "wrapped to first note")
+        model.stepSearch(backwards: true)
+        try vexpectEqual(model.selectedIndex, 6, "wrapped backwards")
+        model.closeSearch()
+        try vexpectEqual(model.editorSelection(), NSRange(location: 7, length: 0), "returns to editing without a selection")
+        try vexpectEqual(store.loadSnapshot(count: 7).map(\.text), model.slots.map { Optional($0.text) }, "search leaves disk intact")
+    }
+
+    static func testPendingSearchAndCancellation() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = NotesViewModel(recoveryBase: root.appendingPathComponent("recovery"))
+        let store = try NotesFileStore(url: root)
+        try store.saveSynchronously(text: "other", index: 2)
+        await model.attachFileStore(store)
+        model.updateText("pending draft")
+        model.showSearch()
+        model.updateSearch("other")
+        let obsolete = model.searchTask
+        model.updateSearch("draft")
+        await obsolete?.value
+        await model.searchTask?.value
+        try vexpectEqual(model.search?.current?.slot, 0, "unsaved typing is searchable")
+        try vexpectEqual(model.editorSelection(), NSRange(location: 8, length: 5), "newest query wins")
+        model.updateSearch("not found")
+        await model.searchTask?.value
+        model.stepSearch(backwards: true)
+        try vexpectEqual(model.search?.matches.count, 0, "no matches")
+        model.updateSearch("other")
+        let closing = model.searchTask
+        model.closeSearch()
+        await closing?.value
+        try vexpect(model.search == nil && model.selectedIndex == 0, "dismissed search cannot move to another slot")
+        model.flushPendingSaveSynchronously()
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "pending draft", "draft still saved")
+    }
+
+    static func testSearchRefresh() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotesFileStore(url: root)
+        try store.saveSynchronously(text: "very long match", index: 0)
+        let model = NotesViewModel(recoveryBase: root.appendingPathComponent("recovery"))
+        await model.attachFileStore(store)
+        model.showSearch()
+        model.updateSearch("match")
+        await model.searchTask?.value
+        try store.saveSynchronously(text: "x", index: 0)
+        try store.saveSynchronously(text: "match", index: 3)
+        await model.refreshFromDisk()
+        await model.searchTask?.value
+        try vexpectEqual(model.search?.current?.slot, 3, "new match after external edit")
+        try vexpectEqual(model.editorSelection(), NSRange(location: 0, length: 5), "removed match is not selected")
+        model.select(index: 4)
+        try vexpect(model.search == nil, "manual slot selection ends the search")
+    }
+
+    static func testCursorPersistence() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let preferences = InMemorySettingsStore()
+        let store = try NotesFileStore(url: root)
+        let recovery = root.appendingPathComponent("recovery")
+        for index in 0...1 { try store.saveSynchronously(text: "same text", index: index) }
+        let model = NotesViewModel(cursorPreferences: preferences, recoveryBase: recovery)
+        await model.attachFileStore(store)
+        model.rememberCursor(8, slot: 0, session: model.editorSession)
+        model.select(index: 1)
+        try vexpectEqual(model.editorSelection().location, 0, "identical text has independent positions")
+        model.rememberCursor(2, slot: 1, session: model.editorSession)
+        model.rememberCursor(0, slot: 0, session: model.editorSession)
+        model.moveSelection(delta: -1)
+        try vexpectEqual(model.editorSelection().location, 8, "inactive editor cannot overwrite another cursor")
+        model.rememberCursor(4, slot: 0, session: model.editorSession)
+        model.settleRecoveryForTermination()
+        model.detachFileStore()
+        let next = NotesViewModel(cursorPreferences: preferences, recoveryBase: recovery)
+        await next.attachFileStore(store)
+        try vexpectEqual(next.editorSelection().location, 4, "exit persisted last location")
+        next.select(index: 1)
+        try vexpectEqual(next.editorSelection().location, 2, "switch persisted second location")
+    }
+
+    static func testCursorIsolation() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folderB = root.appendingPathComponent("B")
+        try FileManager.default.createDirectory(at: folderB, withIntermediateDirectories: false)
+        let a = try NotesFileStore(url: root)
+        let b = try NotesFileStore(url: folderB)
+        for store in [a, b] { try store.saveSynchronously(text: "long enough", index: 0) }
+        let model = NotesViewModel(cursorPreferences: InMemorySettingsStore(), recoveryBase: root.appendingPathComponent("drafts"))
+        await model.attachFileStore(a)
+        let session = model.editorSession
+        model.rememberCursor(6, slot: 0, session: session)
+        model.showSearch()
+        model.updateSearch("long")
+        await model.attachFileStore(b)
+        model.rememberCursor(8, slot: 0, session: session)
+        try vexpect(model.search == nil, "query cleared when switching folders")
+        try vexpectEqual(model.editorSelection().location, 0, "old folder events ignored")
+        await model.attachFileStore(a)
+        try vexpectEqual(model.editorSelection().location, 6, "original folder restored")
+        try a.saveSynchronously(text: "x", index: 0)
+        await model.refreshFromDisk()
+        try vexpectEqual(model.editorSelection().location, 1, "shorter note clamps the saved offset")
+        let cursors = CursorPositions(preferences: nil)
+        cursors.useFolder(root.path)
+        cursors.remember(2, slot: 0)
+        try vexpectEqual(cursors.insertionPoint(slot: 0, text: "a👩‍💻b").location, 1, "never split an emoji sequence")
+    }
+
+    static func testSearchKeys() async throws {
+        func capture(_ code: UInt16, _ flags: NSEvent.ModifierFlags, searching: Bool) throws -> CapturedKey? {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                               windowNumber: 0, context: nil, characters: "а",
+                                               charactersIgnoringModifiers: "а", isARepeat: false, keyCode: code)
+            else { throw VerificationFailure("cannot make key event") }
+            return CapturedKey(event: event, searching: searching)
+        }
+        try vexpectEqual(try capture(3, .command, searching: false), .find, "Cmd+F in Russian layout")
+        try vexpectEqual(try capture(36, [], searching: false), nil, "Return stays in the editor")
+        try vexpectEqual(try capture(36, [], searching: true), .nextMatch, "Return during search")
+        try vexpectEqual(try capture(36, .shift, searching: true), .previousMatch, "Shift+Return")
+        try vexpectEqual(try capture(5, [.command, .shift], searching: true), .previousMatch, "Cmd+Shift+G")
+        try vexpectEqual(try capture(53, [], searching: false), nil, "Escape outside search")
+        try vexpectEqual(try capture(53, [], searching: true), .dismissFind, "Escape during search")
+    }
+
+    static func testQuickAccessChoices() async throws {
+        try vexpect(QuickAccessKey.disabled.chord == nil, "disabled registers no key")
+        let chords = QuickAccessKey.allCases.compactMap(\.chord)
+        try vexpectEqual(chords.count, 3, "three presets")
+        try vexpectEqual(Set(chords.map { "\($0.key)-\($0.modifiers)" }).count, 3, "different combinations")
+        try vexpect(chords.allSatisfy { $0.modifiers != 0 }, "no global bare keys")
+        for key in QuickAccessKey.allCases {
+            try vexpectEqual(QuickAccessKey(rawValue: key.rawValue), key, "shortcut preference round trip")
+        }
     }
 
     static func testShortcutKeysMapToSlotMoves() async throws {
