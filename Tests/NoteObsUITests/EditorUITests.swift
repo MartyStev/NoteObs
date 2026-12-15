@@ -61,7 +61,9 @@ struct EditorUITests {
             // A standalone test executable cannot rely on another app yielding focus.
             if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
             try await wait("active test application") { NSApp.isActive }
-            try await wait("key test window") { window.isKeyWindow && window.isVisible }
+            try await wait("key test window") {
+                window.isKeyWindow && window.isVisible && window.occlusionState.contains(.visible)
+            }
         }
         window.contentView?.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
@@ -102,15 +104,23 @@ struct EditorUITests {
             let point = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
             guard let hit = root.hitTest(frame.convert(point, from: nil)),
                   (hit as? NSControl)?.isEnabled != false else { return false }
+            // The first layout of a SwiftUI window can precede its hit-test tree.
+            // Require the same position and recipient on the next run-loop pass.
+            let stable = target?.0 == point && target?.1 === hit
             target = (point, hit)
-            return true
+            return stable
         }
         guard let (point, hit) = target else { throw VerificationFailure("missing control \(id)") }
         print("  click \(id) at \(point), target=\(type(of: hit)), active=\(NSApp.isActive), key=\(window.isKeyWindow)")
-        // Use the actual AppKit button when present. SwiftUI also draws some controls
-        // directly in its hosting view, which needs the mouse events instead.
+        // SwiftUI can render the same button as a native control or inside the
+        // hosting view. Only press an accessibility element with the expected ID.
         if let button = hit as? NSButton {
             button.performClick(nil)
+            return
+        }
+        if let element = window.accessibilityHitTest(window.convertPoint(toScreen: point)) as? NSAccessibilityProtocol,
+           element.accessibilityIdentifier() == id, element.accessibilityPerformPress() {
+            print("  accessibility press \(id)")
             return
         }
         // AppKit buttons wait for mouseUp inside mouseDown. Queue both before dispatch.
@@ -118,7 +128,8 @@ struct EditorUITests {
             guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                                                 timestamp: ProcessInfo.processInfo.systemUptime,
                                                 windowNumber: window.windowNumber, context: nil,
-                                                eventNumber: 0, clickCount: 1, pressure: 1) else {
+                                                eventNumber: 0, clickCount: type == .mouseMoved ? 0 : 1,
+                                                pressure: type == .leftMouseDown ? 1 : 0) else {
                 throw VerificationFailure("could not create mouse event")
             }
             NSApp.postEvent(event, atStart: false)
@@ -259,7 +270,13 @@ struct EditorUITests {
         try store.saveSynchronously(text: "external", index: 0)
         await model.flushPendingSaves()
         try vexpectEqual(model.conflicts[0]?.disk, "external", "conflict detected before comparison")
-        try await compare(["local", "external"], button: "conflict.keepFile")
+        do {
+            try await compare(["local", "external"], button: "conflict.keepFile")
+        } catch {
+            let versions = try? await model.versions(index: 0, session: session)
+            print("  conflict pending=\(model.conflicts[0] != nil), history failure=\(model.historyFailures.contains(0)), draft archived=\(versions?.first?.text == "local")")
+            throw error
+        }
         try await wait("file chosen") { editor.string == "external" && model.conflicts.isEmpty }
         let versions = try await model.versions(index: 0, session: session)
         try vexpectEqual(versions.first?.text, "local", "draft still recoverable")
