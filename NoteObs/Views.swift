@@ -106,6 +106,7 @@ struct ContentView: View {
                         .padding(.top, 6)
                         .padding(.horizontal, 10)
 
+                        VersionNotice(viewModel: viewModel)
                         NoteSearchBar(viewModel: viewModel, theme: theme)
 
                         if !settings.isFolderReady {
@@ -188,8 +189,20 @@ struct HeaderBarView: View {
                     theme: theme,
                     action: { viewModel.showSearch() }
                 )
-                if viewModel.isSaveFailing {
+                HeaderIconButton(
+                    systemName: "clock.arrow.circlepath",
+                    tooltip: "История версий",
+                    theme: theme,
+                    disabled: viewModel.versionSession == nil,
+                    action: { NotificationCenter.default.post(name: .openNoteVersions, object: nil) }
+                )
+                if let index = viewModel.historyFailures.min() {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .help("Не удалось сохранить версию заметки \(index + 1) в локальной истории. Проверьте свободное место и права доступа.")
+                } else if viewModel.isSaveFailing {
                     Label("не сохранено", systemImage: "exclamationmark.arrow.circlepath")
+                        .labelStyle(.iconOnly)
                         .lineLimit(1)
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)

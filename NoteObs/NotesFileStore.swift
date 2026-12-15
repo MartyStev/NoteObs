@@ -68,6 +68,23 @@ public enum SlotRead: Sendable, Equatable {
     }
 }
 
+struct NoteConflict: Error, Identifiable, Sendable {
+    let id = UUID()
+    let disk: String
+}
+
+/// Shared by successive generations of one pending edit. Only the folder's serial write
+/// queue reads or advances the baseline, including when an already queued task was cancelled.
+final class WriteBaseline: @unchecked Sendable {
+    fileprivate var text: String
+    fileprivate let history: NoteHistory
+
+    init(text: String, history: NoteHistory) {
+        self.text = text
+        self.history = history
+    }
+}
+
 public struct NotesFileStore: Sendable {
     public let folderURL: URL
     let identity: NotesFolderIdentity
@@ -148,20 +165,25 @@ public struct NotesFileStore: Sendable {
 
     nonisolated(nonsending)
     public func save(text: String, index: Int) async throws {
+        try await save(text: text, index: index, baseline: nil)
+    }
+
+    nonisolated(nonsending)
+    func save(text: String, index: Int, baseline: WriteBaseline?) async throws {
         let store = self
         try await writeQueue.perform {
-            try store.saveSynchronously(text: text, index: index)
+            try store.saveSynchronously(text: text, index: index, baseline: baseline)
         }
     }
 
     /// Writes several slots before the process ends, behind any write already queued for the folder,
     /// waiting at most `timeout`. Answers the slots confirmed written.
-    func saveBeforeExit(_ texts: [Int: String], timeout: TimeInterval) -> [Int] {
+    func saveBeforeExit(_ texts: [Int: String], baselines: [Int: WriteBaseline] = [:], timeout: TimeInterval) -> [Int] {
         let store = self
         let written = ReadResult<[Int]>()
         let finished = writeQueue.performAndWait(timeout: timeout) {
             written.set(texts.compactMap { index, text in
-                (try? store.saveSynchronously(text: text, index: index)) == nil ? nil : index
+                (try? store.saveSynchronously(text: text, index: index, baseline: baselines[index])) == nil ? nil : index
             })
         }
         return finished ? (written.value ?? []) : []
@@ -170,17 +192,40 @@ public struct NotesFileStore: Sendable {
     /// The write itself, on whatever thread calls it. The app goes through `save`, which keeps it
     /// off the main actor and the cooperative pool; termination calls this under a deadline.
     public func saveSynchronously(text: String, index: Int) throws {
+        try saveSynchronously(text: text, index: index, baseline: nil)
+    }
+
+    private func saveSynchronously(text: String, index: Int, baseline: WriteBaseline?) throws {
         let url = fileURL(for: index)
-        guard let data = text.data(using: .utf8) else {
-            throw NotesFileStoreError.writeFailed
+        let data = Data(text.utf8)
+        func checkedRead() throws -> String? {
+            let read = readSlot(at: url)
+            guard read != .unreadable else { throw NotesFileStoreError.slotUnreadable }
+            if let baseline, let disk = read.text,
+               !disk.utf8.elementsEqual(text.utf8), !disk.utf8.elementsEqual(baseline.text.utf8) {
+                throw NoteConflict(disk: disk)
+            }
+            return read.text
         }
-        // Checked at the last moment before writing: a note that went unreadable since the folder was
-        // last read is still somebody's content, and an atomic write would replace it outright.
-        if case .unreadable = readSlot(at: url) {
-            throw NotesFileStoreError.slotUnreadable
+
+        let disk = try checkedRead()
+        if let baseline {
+            if !baseline.text.utf8.elementsEqual(text.utf8) {
+                try baseline.history.archiveBeforeWrite(baseline.text, index: index)
+            }
+            if let disk, disk.utf8.elementsEqual(text.utf8) {
+                baseline.text = text
+                return
+            }
+            // Archiving can take time. Revalidate after it, just before the atomic replacement.
+            if let current = try checkedRead(), current.utf8.elementsEqual(text.utf8) {
+                baseline.text = text
+                return
+            }
         }
         do {
             try data.write(to: url, options: .atomic)
+            baseline?.text = text
         } catch {
             throw classificationOfWriteFailure()
         }

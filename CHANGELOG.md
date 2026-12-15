@@ -2,6 +2,17 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match `CFBundleShortVersionString`.
 
+## [0.9] — 2026-12-15
+
+### Added
+- Local version history keeps up to 30 previous texts for each note in each folder. The clock button opens a side-by-side comparison with an option to restore a version.
+- When a file and an unsaved draft diverge, NoteObs pauses that note and lets you keep either version or decide later. Further typing stays in the recovery draft.
+- Ten regression checks cover version retention, restoration, conflicting edits, reconnects, retries, queued writes, local backup failure and quitting.
+
+### Changed
+- Saving rechecks the file before replacement, including retries and the final flush at quit. A file that changes again during review requires a new decision.
+- Restoring a version and resolving a conflict preserve the replaced text in local history.
+
 ## [0.8] — 2026-12-15
 
 ### Added

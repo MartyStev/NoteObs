@@ -123,6 +123,16 @@ public enum NotesVerificationSuite {
             VerificationCase(name: "sequential updates keep the newest value") { try await testSequentialUpdatesKeepNewestValue() },
             VerificationCase(name: "external edits are picked up from disk") { try await testRefreshFromDiskPicksUpExternalChanges() },
             VerificationCase(name: "a stale disk revision does not clobber newer typing") { try await testStaleDiskRevisionDoesNotClobberNewerLocalTyping() },
+            VerificationCase(name: "restore saves the replaced version and tracks outside edits") { try await testVersionRestore() },
+            VerificationCase(name: "versions are bounded and isolated by folder and note") { try await testVersionLimitAndScope() },
+            VerificationCase(name: "keeping the file preserves the latest draft and other slots") { try await testTakeFileAfterConflict() },
+            VerificationCase(name: "both choices revalidate an updated conflict") { try await testConflictChangesDuringReview() },
+            VerificationCase(name: "a conflict at exit survives as a recovery offer") { try await testConflictAtExit() },
+            VerificationCase(name: "retry rechecks the file before replacing it") { try await testRetryAfterExternalEdit() },
+            VerificationCase(name: "resuming offline edits checks the file for conflicts") { try await testConflictOnResume() },
+            VerificationCase(name: "queued saves and matching edits do not create false conflicts") { try await testQueuedWriteBaseline() },
+            VerificationCase(name: "restoring a version rechecks the file against the last read") { try await testRestoreWithConflict() },
+            VerificationCase(name: "a failed local backup stops replacement until retry") { try await testHistoryFailureProtectsNote() },
             VerificationCase(name: "a transient empty read does not wipe a note") { try await testTransientEmptyReadDoesNotWipeLocalNote() },
             VerificationCase(name: "a temporarily missing file does not wipe a note") { try await testTemporarilyMissingFileDoesNotWipeLocalNote() },
             VerificationCase(name: "our own save echo is ignored by the refresh") { try await testOwnSaveEchoIsIgnoredByRefresh() },
@@ -272,7 +282,217 @@ public enum NotesVerificationSuite {
         await viewModel.refreshFromDisk()
         try vexpectEqual(viewModel.slots[0].text, "hello world", "newer local typing kept")
         await viewModel.flushPendingSaves()
-        try vexpectEqual(try VerificationWorkspace.read(slot), "hello world", "newer typing written back")
+        try vexpectEqual(try VerificationWorkspace.read(slot), "hell", "external version left for review")
+        guard let conflict = viewModel.conflicts[0] else { throw VerificationFailure("expected conflict") }
+        try vexpectEqual(conflict.disk, "hell", "review shows the file")
+        viewModel.keepLocal(conflict, index: 0)
+        await viewModel.flushPendingSaves()
+        try vexpectEqual(try VerificationWorkspace.read(slot), "hello world", "newer typing written back after review")
+    }
+
+    // Each scenario gets independent note and application-support trees.
+    private static func withVersions(
+        _ run: (NotesViewModel, NotesFileStore, RecoveryStore, UUID) async throws -> Void
+    ) async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("notes")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let store = try NotesFileStore(url: folder)
+        let recovery = RecoveryStore(baseDirectory: root.appendingPathComponent("local"), identity: store.identity)
+        let model = NotesViewModel(recoveryBase: recovery.baseDirectory)
+        defer { model.detachFileStore(); recovery.settle() }
+        try store.saveSynchronously(text: "original 🗒️", index: 0)
+        await model.attachFileStore(store)
+        guard let session = model.versionSession else { throw VerificationFailure("missing session") }
+        try await run(model, store, recovery, session)
+    }
+
+    static func testVersionRestore() async throws {
+        try await withVersions { model, store, recovery, session in
+            model.updateText("second")
+            model.flushPendingSaveSynchronously()
+            try store.saveSynchronously(text: "third", index: 0)
+            await model.refreshFromDisk()
+            let items = try await model.versions(index: 0, session: session)
+            try vexpectEqual(items.map(\.text), ["second", "original 🗒️"], "exit and external snapshots")
+            guard let original = items.last else { throw VerificationFailure("no original") }
+            try vexpect(model.restore(original, index: 0, session: session), "restored")
+            try vexpect(!model.restore(original, index: 0, session: session), "pending edit protected")
+            await model.flushPendingSaves()
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), original.text, "restore landed")
+            let persisted = try await NoteHistory(recovery: recovery).versions(index: 0)
+            try vexpectEqual(persisted.first?.text, "third", "restore can be reversed")
+            try vexpectEqual(try FileManager.default.contentsOfDirectory(atPath: store.folderURL.path).count, 7,
+                             "only notes belong in the shared folder")
+            try vexpect(recovery.drafts().isEmpty, "versions are not recovery offers")
+        }
+    }
+
+    static func testVersionLimitAndScope() async throws {
+        try await withVersions { model, store, recovery, session in
+            let history = NoteHistory(recovery: recovery)
+            for i in 0...NoteHistory.limit { try history.archiveBeforeWrite("version \(i)", index: 0) }
+            try history.archiveBeforeWrite("version \(NoteHistory.limit)", index: 0)
+            let items = try await history.versions(index: 0)
+            try vexpectEqual(items.count, NoteHistory.limit, "bounded history")
+            try vexpectEqual(items.last?.text, "version 1", "only oldest expired")
+            let otherSlot = try await history.versions(index: 1)
+            try vexpect(otherSlot.isEmpty, "slot isolation")
+            let other = store.folderURL.deletingLastPathComponent().appendingPathComponent("other")
+            try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+            await model.attachFileStore(try NotesFileStore(url: other))
+            guard let next = model.versionSession, let item = items.first else { throw VerificationFailure("missing item") }
+            let otherFolder = try await model.versions(index: 0, session: next)
+            try vexpect(otherFolder.isEmpty, "folder isolation")
+            try vexpect(!model.restore(item, index: 0, session: session), "expired comparison ignored")
+        }
+    }
+
+    static func testTakeFileAfterConflict() async throws {
+        try await withVersions { model, store, recovery, session in
+            model.updateText("local")
+            try store.saveSynchronously(text: "remote", index: 0)
+            model.select(index: 1)
+            await model.flushPendingSaves()
+            guard let conflict = model.conflicts[0] else { throw VerificationFailure("no conflict on switch") }
+            model.updateText("other slot")
+            model.select(index: 0)
+            model.updateText("latest local")
+            await model.flushPendingSaves()
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "remote", "autosave paused")
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 1)), "other slot", "other slot saved")
+            try vexpectEqual(recovery.contents(ofSlotAt: 0), "latest local", "mirror kept up")
+            let accepted = await model.keepFile(conflict, index: 0)
+            try vexpect(accepted && model.conflicts.isEmpty, "file accepted")
+            try vexpectEqual(model.slots[0].text, "remote", "editor updated")
+            let items = try await model.versions(index: 0, session: session)
+            try vexpectEqual(items.first?.text, "latest local", "discarded local version preserved")
+            try vexpect(recovery.drafts().isEmpty, "decision cleared mirror")
+        }
+    }
+
+    static func testConflictChangesDuringReview() async throws {
+        try await withVersions { model, store, _, session in
+            model.updateText("mine")
+            try store.saveSynchronously(text: "theirs", index: 0)
+            await model.flushPendingSaves()
+            guard let first = model.conflicts[0] else { throw VerificationFailure("no conflict") }
+            try store.saveSynchronously(text: "newer", index: 0)
+            let stale = await model.keepFile(first, index: 0)
+            try vexpect(!stale && !model.keepLocal(first, index: 0), "expired choices rejected")
+            guard let second = model.conflicts[0] else { throw VerificationFailure("lost conflict") }
+            try vexpectEqual(second.disk, "newer", "updated comparison")
+            model.keepLocal(second, index: 0)
+            try store.saveSynchronously(text: "newest", index: 0)
+            await model.flushPendingSaves()
+            guard let third = model.conflicts[0] else { throw VerificationFailure("unchecked overwrite") }
+            try vexpectEqual(third.disk, "newest", "save revalidated the chosen version")
+            model.keepLocal(third, index: 0)
+            await model.flushPendingSaves()
+            let items = try await model.versions(index: 0, session: session)
+            try vexpectEqual(items.first?.text, "newest", "file archived before replacement")
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "mine", "local choice saved")
+        }
+    }
+
+    static func testConflictAtExit() async throws {
+        try await withVersions { model, store, recovery, _ in
+            model.updateText("pending")
+            try store.saveSynchronously(text: "changed", index: 0)
+            model.settleRecoveryForTermination()
+            model.flushPendingSaveSynchronously()
+            model.detachFileStore()
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "changed", "exit respects file")
+            let next = NotesViewModel(recoveryBase: recovery.baseDirectory)
+            await next.attachFileStore(store)
+            try vexpectEqual(next.recoveryOffers.first?.text, "pending", "unconfirmed text offered at launch")
+            try vexpectEqual(next.slots[0].text, "changed", "external edit intact")
+        }
+    }
+
+    static func testRetryAfterExternalEdit() async throws {
+        try await withVersions { model, store, _, _ in
+            let url = store.fileURL(for: 0)
+            try VerificationWorkspace.blockSlot(url)
+            model.updateText("queued")
+            await model.flushPendingSaves()
+            try vexpect(model.isSaveFailing, "transient failure")
+            try FileManager.default.removeItem(at: url)
+            try store.saveSynchronously(text: "replacement", index: 0)
+            await model.flushPendingSaves()
+            try vexpectEqual(model.conflicts[0]?.disk, "replacement", "retry stopped on conflict")
+            try vexpect(!model.isSaveFailing, "no retry while awaiting review")
+        }
+    }
+
+    static func testConflictOnResume() async throws {
+        try await withVersions { model, store, _, _ in
+            model.suspendFileStore()
+            model.updateText("offline")
+            try store.saveSynchronously(text: "online", index: 0)
+            await model.attachFileStore(store)
+            await model.flushPendingSaves()
+            try vexpectEqual(model.slots[0].text, "offline", "local edit kept")
+            try vexpectEqual(model.conflicts[0]?.disk, "online", "remote edit offered")
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "online", "resume guarded")
+        }
+    }
+
+    static func testQueuedWriteBaseline() async throws {
+        try await withVersions { model, store, _, session in
+            let queue = FileWriteQueue.shared(for: store.folderURL)
+            let gate = OpeningGate()
+            Task { try await queue.perform { gate.pause() } }
+            try await gate.waitUntilPaused()
+            model.updateText("first")
+            model.select(index: 1)
+            await Task.yield()
+            model.select(index: 0)
+            model.updateText("second")
+            gate.resume()
+            model.flushPendingSaveSynchronously()
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "second", "own queued save recognized")
+            let items = try await model.versions(index: 0, session: session)
+            try vexpectEqual(items.last?.text, "original 🗒️", "original retained")
+            model.updateText("identical")
+            try store.saveSynchronously(text: "identical", index: 0)
+            await model.flushPendingSaves()
+            try vexpect(model.conflicts.isEmpty, "matching concurrent edits are harmless")
+        }
+    }
+
+    static func testRestoreWithConflict() async throws {
+        try await withVersions { model, store, recovery, session in
+            model.updateText("second")
+            model.flushPendingSaveSynchronously()
+            let items = try await model.versions(index: 0, session: session)
+            guard let first = items.first else { throw VerificationFailure("missing revision") }
+            try store.saveSynchronously(text: "", index: 0)
+            try vexpect(model.restore(first, index: 0, session: session), "restoring in the editor")
+            await model.flushPendingSaves()
+            try vexpectEqual(model.conflicts[0]?.disk, "", "empty external file is a real conflict")
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "", "file untouched")
+            try vexpectEqual(recovery.contents(ofSlotAt: 0), first.text, "restore mirrored")
+            let history = try await model.versions(index: 0, session: session)
+            try vexpectEqual(history.first?.text, "second", "previous text still available")
+        }
+    }
+
+    static func testHistoryFailureProtectsNote() async throws {
+        try await withVersions { model, store, recovery, _ in
+            let obstruction = recovery.directoryURL.appendingPathComponent("history")
+            try "occupied".write(to: obstruction, atomically: true, encoding: .utf8)
+            model.updateText("new")
+            await model.flushPendingSaves()
+            try vexpect(model.isSaveFailing && model.historyFailures.contains(0), "backup failure reported")
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "original 🗒️", "note protected")
+            try vexpectEqual(recovery.contents(ofSlotAt: 0), "new", "pending change safe")
+            try FileManager.default.removeItem(at: obstruction)
+            await model.flushPendingSaves()
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "new", "retry saved change")
+            try vexpect(model.historyFailures.isEmpty, "successful retry cleared warning")
+        }
     }
 
     static func testTransientEmptyReadDoesNotWipeLocalNote() async throws {

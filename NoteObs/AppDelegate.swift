@@ -14,6 +14,7 @@ extension NSApplication {
 }
 
 extension Notification.Name {
+    static let openNoteVersions = Notification.Name("openNoteVersions")
     static let openSettingsWindow = Notification.Name("openSettingsWindow")
 }
 
@@ -260,6 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let container = AppContainer.shared
     private var window: NSWindow?
     private var windowController: NSWindowController?
+    private var versionsWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var settingsWindowController: NSWindowController?
     private var cancellables = Set<AnyCancellable>()
@@ -339,6 +341,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             .store(in: &cancellables)
 
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(showVersionsWindow),
+            name: .openNoteVersions,
+            object: nil
+        )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(showSettingsWindow),
@@ -544,6 +552,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window?.orderOut(nil)
     }
 
+    @objc private func showVersionsWindow() {
+        let model = container.viewModel
+        guard let session = model.versionSession else { return }
+        let index = model.selectedIndex
+        versionsWindow?.close()
+        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 490),
+                             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.title = "Заметка \(index + 1) — NoteObs"
+        panel.contentViewController = NSHostingController(rootView: NoteVersionsView(
+            model: model, index: index, session: session, close: { [weak panel] in panel?.close() }
+        ))
+        panel.delegate = self
+        panel.level = container.windowState.isPinned ? .statusBar : .normal
+        panel.setContentSize(NSSize(width: 800, height: 490))
+        panel.center()
+        versionsWindow = panel
+        NSApp.bringToFront()
+        panel.makeKeyAndOrderFront(nil)
+    }
+
     @objc private func showSettingsWindow() {
         if settingsWindow == nil {
             let hosting = NSHostingController(
@@ -584,6 +613,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        if let versionsWindow, notification.object as? NSWindow === versionsWindow {
+            self.versionsWindow = nil
+            return
+        }
         if container.windowState.isDetached {
             container.windowState.isDetached = false
         }

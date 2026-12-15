@@ -36,6 +36,8 @@ NoteObs has no server, no cloud and no account of its own. Your notes are the fi
 - Press `⌃⌥N` from any app to show or hide NoteObs. Choose another preset or turn the shortcut off in Settings → Система. If another app already uses the shortcut, NoteObs shows a warning there.
 - Click the magnifying glass or press `⌘F` to search all seven notes, including unsaved edits. Search ignores case, starts at the current note and wraps around. The counter shows your position among all matches.
 - Each note remembers its insertion point across switches and restarts. Only cursor offsets are saved in local preferences, grouped by folder.
+- Click the clock beside search to compare the current note with a previous version. Pick a timestamp and click **Восстановить** to restore it. The replaced text goes into history too.
+- When unsaved edits conflict with the file, click **Сравнить** to review both texts side by side. Keep your draft, keep the file or decide later. You can copy text between the preview and the editor to combine edits manually.
 - Markdown text with clickable links (`https://`, `mailto:`, `obsidian://`) and checkboxes (`- [ ]` / `- [x]`).
 - Font family and size, panel color and opacity, blur style, window size, launch at login.
 - Right-click the icon for the list of notes, "Open folder in Finder", "Settings…" and "Quit NoteObs".
@@ -63,14 +65,16 @@ A cloud folder behaves differently from a local disk: access may wait for a macO
 
 - **Unsaved text has a local backup.** Changes are queued in `~/Library/Application Support/NoteObs/recovery`, outside the cloud folder. Rapid edits to the same draft share a pending write that keeps the latest text. If the app quits before the folder took the text, NoteObs offers to restore it on the next launch.
 - **Nothing is written over an existing note until the folder has loaded.** Text typed while a note is loading stays in a separate draft. If more than one draft survived, you can review the versions and choose one to restore or keep the folder copy. This decision discards the other drafts for that note.
-- **Edits from elsewhere are not overwritten.** If a note changed on another Mac and was left untouched here, the version in the folder wins.
+- **Conflicts pause one note.** On each save, including retries and quit, NoteObs checks the file against the last known text. A different edit pauses writes for that note while the draft continues to update locally. Choosing a version checks the file again. If you quit before deciding, the draft appears as a recovery offer on the next launch.
+- **History stays on this Mac.** NoteObs keeps up to 30 previous versions per note and folder as plain UTF-8 files in `~/Library/Application Support/NoteObs/recovery/<folder scope>/history/`. Copies can outlive a deleted note or a folder switch. A save waits for the previous text to be archived. A clean note also archives its previous text when NoteObs observes an external change. A warning appears if local archiving fails.
 - **An unreadable file never turns into an empty note.** If a file exists but can't be read (not UTF-8, not downloaded yet), writing to the folder stops, and NoteObs offers to open the folder in Finder and check again.
 - **A slow or stalled folder doesn't freeze the app.** A read waits up to 5 seconds; if macOS is still asking for access, NoteObs says so and reconnects the folder on its own once it answers. A write that is taking too long is flagged as "not saving".
 - **Failed writes are retried** with a growing delay, and each note has its own queue, so working in one note never cancels another's write.
 
 ### Limitations
 
-- If the same note is edited on two Macs at the same time, the cloud client may create a conflict copy. That is for the cloud to resolve, not the app.
+- History covers saves and changes observed while NoteObs is open. It cannot reconstruct intermediate edits made elsewhere.
+- Another editor can still write between the final check and atomic replacement. Cloud clients can also create their own conflict copies. NoteObs only compares the seven slot files it sees locally.
 - The first time you pick a folder in a cloud drive, macOS asks for permission to access its files, and you need to approve it.
 
 ## Installation
@@ -99,6 +103,7 @@ make icon          # redraw the icon, Assets/AppIcon.icns
 | `FolderSession.swift` | Background folder checks, read ordering, timeouts and late answers |
 | `SaveCoordinator.swift` | Per-note delayed writes, retries, stall indicators and flushing before exit |
 | `NotesFileStore.swift` | Reading and writing `slotN.md`, the per-folder write queue, protection for unreadable files |
+| `NoteHistory.swift`, `NoteVersionsView.swift` | Bounded local version history, comparison and conflict choices |
 | `RecoveryStore.swift` | Backups of unconfirmed text, and carrying them over from earlier builds |
 | `NotesExternalChangeMonitor.swift` | Watching the files for outside changes |
 | `NotesFolderAccess.swift` | Folder bookmarks and access, one identity for a folder reached by different paths |

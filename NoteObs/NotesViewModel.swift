@@ -20,6 +20,11 @@ final class NotesViewModel: ObservableObject {
     /// Text that is typed but not on disk yet. Shown as a non-blocking hint instead of an alert.
     @Published private(set) var isSaveFailing = false
 
+    @Published private(set) var conflicts: [Int: NoteConflict] = [:]
+    @Published private(set) var versionSession: UUID?
+    @Published private(set) var historyRevision: [Int: Int] = [:]
+    @Published private(set) var historyFailures: Set<Int> = []
+
     /// Unwritten text a previous session left behind, waiting for the user to accept or drop it.
     @Published private(set) var recoveryOffers: [RecoveryOffer] = []
     private var offeredFiles: [Int: [URL]] = [:]
@@ -177,16 +182,27 @@ final class NotesViewModel: ObservableObject {
         guard attachedPath != nil else { return }
         recovery.mirror(text: text, index: index, replacing: drafts)
         slotChanges[index] += 1
-        saves?.enqueue(text, index: index, immediately: immediately)
+        guard conflicts[index] == nil else { return }
+        saves?.enqueue(text, index: index, expected: syncedTexts[index], immediately: immediately)
     }
 
     private func enableWrites(to store: NotesFileStore) {
-        let coordinator = SaveCoordinator(store: store, stallTimeout: writeStallTimeout)
+        let coordinator = SaveCoordinator(store: store, history: NoteHistory(recovery: recovery),
+                                          stallTimeout: writeStallTimeout)
+        coordinator.onArchiveFailure = { [weak self] index in self?.historyFailures.insert(index) }
+        coordinator.onConflict = { [weak self] index, conflict in
+            guard let self else { return }
+            self.archiveObserved(self.syncedTexts[index], index: index)
+            self.conflicts[index] = conflict
+            self.slotChanges[index] += 1
+        }
         coordinator.onConfirmed = { [weak self] index, text in
             guard let self else { return }
             self.syncedTexts[index] = text
             self.slotChanges[index] += 1
             self.recovery.discard(index: index)
+            self.historyFailures.remove(index)
+            self.historyRevision[index, default: 0] &+= 1
         }
         coordinator.onFailureState = { [weak self] failing in self?.isSaveFailing = failing }
         coordinator.onFolderError = { [weak self] index, error in
@@ -197,6 +213,76 @@ final class NotesViewModel: ObservableObject {
             }
         }
         saves = coordinator
+        versionSession = fileStoreToken
+    }
+
+    private func archiveObserved(_ text: String, index: Int) {
+        saves?.history.archive(text, index: index) { [weak self, fileStoreToken] success in
+            guard let self, self.fileStoreToken == fileStoreToken else { return }
+            if !success { self.historyFailures.insert(index) }
+            self.historyRevision[index, default: 0] &+= 1
+        }
+    }
+
+    func versions(index: Int, session: UUID) async throws -> [NoteVersion] {
+        guard session == versionSession, let saves else { throw CancellationError() }
+        let versions = try await saves.history.versions(index: index)
+        guard session == versionSession else { throw CancellationError() }
+        return versions
+    }
+
+    func canRestore(index: Int, session: UUID) -> Bool {
+        slots.indices.contains(index) && session == versionSession && conflicts[index] == nil && saves?.isPending(index) == false
+            && offeredFiles[index] == nil
+    }
+
+    @discardableResult
+    func restore(_ version: NoteVersion, index: Int, session: UUID) -> Bool {
+        guard canRestore(index: index, session: session) else { return false }
+        slots[index].text = version.text
+        if let search { updateSearch(search.query) }
+        scheduleSave(text: version.text, index: index, immediately: true)
+        return true
+    }
+
+    /// The choice only authorizes replacing the exact file shown in the comparison.
+    @discardableResult
+    func keepLocal(_ conflict: NoteConflict, index: Int) -> Bool {
+        guard conflicts[index]?.id == conflict.id, saves != nil else { return false }
+        syncedTexts[index] = conflict.disk
+        conflicts[index] = nil
+        scheduleSave(text: slots[index].text, index: index, immediately: true)
+        return true
+    }
+
+    /// Preserve the rejected draft before letting go of its recovery mirror. A keystroke,
+    /// another incoming revision or a folder switch while waiting invalidates the decision.
+    @discardableResult
+    func keepFile(_ conflict: NoteConflict, index: Int) async -> Bool {
+        guard conflicts[index]?.id == conflict.id, let saves else { return false }
+        let change = slotChanges[index]
+        let local = slots[index].text
+        let saved = await withCheckedContinuation { continuation in
+            saves.history.archive(local, index: index, includeEmpty: true) { continuation.resume(returning: $0) }
+        }
+        guard self.saves === saves, conflicts[index]?.id == conflict.id else { return false }
+        guard saved else {
+            historyFailures.insert(index)
+            return false
+        }
+        historyFailures.remove(index)
+        guard slotChanges[index] == change,
+              let snapshot = await refreshSnapshot(), snapshot[index].text != nil,
+              self.saves === saves, conflicts[index]?.id == conflict.id,
+              slotChanges[index] == change else { return false }
+        slots[index].text = conflict.disk
+        syncedTexts[index] = conflict.disk
+        slotChanges[index] += 1
+        conflicts[index] = nil
+        recovery.discard(index: index)
+        historyRevision[index, default: 0] &+= 1
+        if let search { updateSearch(search.query) }
+        return true
     }
 
     private func closeFolderOverUnreadableSlots(_ indices: [Int]) {
@@ -205,8 +291,8 @@ final class NotesViewModel: ObservableObject {
         folderUnreadableHandler?(indices)
     }
 
-    /// Attaches a notes folder. When this is the folder a previous session was suspended on,
-    /// the text kept in memory wins: the folder went away while it owed us a write.
+    /// Attaches a notes folder. A suspended edit can resume automatically only when the file
+    /// has not diverged from its last confirmed state.
     ///
     /// Text a dead session left unwritten is surfaced as a recovery offer instead of being applied
     /// or discarded silently.
@@ -220,6 +306,8 @@ final class NotesViewModel: ObservableObject {
         let resuming = contentFolderKey == folderKey && attachedPath == folderKey
         closeSearch()
         if attachedPath != folderKey {
+            conflicts = [:]
+            historyFailures.removeAll()
             cursors.useFolder(folderKey)
             editorSession = UUID()
             // Even a folder that never answered can own typed text. Clear it before switching
@@ -236,6 +324,7 @@ final class NotesViewModel: ObservableObject {
         // previous folder's handle goes too, so nothing typed now can reach it.
         saves?.cancelAll()
         saves = nil
+        versionSession = nil
         externalChangeMonitor?.stop()
         externalChangeMonitor = nil
         attachedPath = folderKey
@@ -275,6 +364,8 @@ final class NotesViewModel: ObservableObject {
         contentFolderKey = folderKey
         // What this session last confirmed on disk, per slot, before the loop rewrites it.
         let confirmedTexts = syncedTexts
+        let priorConflicts = conflicts
+        conflicts = [:]
         for index in slots.indices {
             let localText = slots[index].text
             let diskText = diskTexts[index].text
@@ -290,13 +381,20 @@ final class NotesViewModel: ObservableObject {
             let typedBeforeRead = !diskHasNote && unresolved.contains { $0.text == localText }
             // Resuming only pushes what the folder was never given. A note that was written and not
             // touched since is clean: if the disk differs now, someone else changed it, and that wins.
-            let owedOnResume = resuming && localText != confirmedTexts[index]
+            let owedOnResume = resuming && (localText != confirmedTexts[index] || priorConflicts[index] != nil)
+            if resuming, let diskText, diskText != confirmedTexts[index] {
+                archiveObserved(confirmedTexts[index], index: index)
+            }
             // A note the user emptied is owed too: requiring text here would bring the old content back.
             if localText != diskText, unresolved.allSatisfy({ $0.text == localText }),
                owedOnResume || (typedBeforeRead && !localText.isEmpty) {
                 // Written through the folder's write queue like any other save: a write parked by
                 // the provider must not freeze the app, and must not be overtaken by an older one.
-                syncedTexts[index] = diskText ?? ""
+                if owedOnResume, let diskText, diskText != confirmedTexts[index] || priorConflicts[index] != nil {
+                    conflicts[index] = NoteConflict(disk: diskText)
+                } else {
+                    syncedTexts[index] = diskText ?? ""
+                }
                 scheduleSave(text: localText, index: index, immediately: true, replacing: unresolved.map(\.url))
                 continue
             }
@@ -351,6 +449,7 @@ final class NotesViewModel: ObservableObject {
         fileStoreToken = UUID()
         saves?.cancelAll()
         saves = nil
+        versionSession = nil
         externalChangeMonitor?.stop()
         externalChangeMonitor = nil
     }
@@ -361,6 +460,7 @@ final class NotesViewModel: ObservableObject {
         cursors.useFolder(nil)
         editorSession = UUID()
         suspendFileStore()
+        conflicts = [:]
         attachedPath = nil
         contentFolderKey = nil
         isFolderStalled = false
@@ -387,17 +487,21 @@ final class NotesViewModel: ObservableObject {
     /// Reads the folder off the main actor: on a synced drive a healthy read of seven files can
     /// still block for hundreds of milliseconds while the provider is catching up.
     func refreshFromDisk() async {
-        guard let fileStore = saves?.store, !isFolderStalled else { return }
+        _ = await refreshSnapshot()
+    }
+
+    private func refreshSnapshot() async -> [SlotRead]? {
+        guard let fileStore = saves?.store, !isFolderStalled else { return nil }
         let expectedToken = fileStoreToken
         let changesBefore = slotChanges
         let outcome = await folderSession.read(fileStore, count: slots.count)
-        guard fileStoreToken == expectedToken else { return }
-        if case .superseded = outcome { return }
+        guard fileStoreToken == expectedToken else { return nil }
+        if case .superseded = outcome { return nil }
         guard case .loaded(let texts) = outcome else {
             isFolderStalled = true
             suspendFileStore()
             folderStalledHandler?()
-            return
+            return nil
         }
         let unreadable = texts.indices.filter { texts[$0] == .unreadable }
         guard unreadable.isEmpty else {
@@ -406,13 +510,14 @@ final class NotesViewModel: ObservableObject {
             // known to match the folder: on reopening, the folder's content wins and anything still
             // owed is offered back rather than written over it.
             closeFolderOverUnreadableSlots(unreadable)
-            return
+            return nil
         }
         // A slot that saw a keystroke, or one of our writes landing, while we were reading is behind
         // in this snapshot: applying it would put older text back. The other slots are current, and
         // dropping them too would miss an external edit until the next file event.
         let settled = Set(slots.indices.filter { slotChanges[$0] == changesBefore[$0] })
         applyDiskSnapshot(texts, to: settled)
+        return texts
     }
 
     /// Lands every queued mirror. Called before the synchronous write on termination: that write
@@ -427,13 +532,22 @@ final class NotesViewModel: ObservableObject {
         for index in slots.indices where indices.contains(index) {
             // Missing and unreadable files are left alone: neither is evidence the note changed.
             guard let diskText = reads[index].text else { continue }
+            if let conflict = conflicts[index] {
+                if !conflict.disk.utf8.elementsEqual(diskText.utf8) {
+                    archiveObserved(conflict.disk, index: index)
+                    conflicts[index] = NoteConflict(disk: diskText)
+                }
+                continue
+            }
+            guard saves?.isPending(index) == false else { continue }
             // Our own write coming back through the file monitor.
-            if diskText == syncedTexts[index] { continue }
+            if diskText.utf8.elementsEqual(syncedTexts[index].utf8) { continue }
             // Unsaved local typing is authoritative; the disk copy is behind, not ahead.
             if slots[index].text != syncedTexts[index] { continue }
             // Never blank a note over a transient or half-synced read.
             if diskText.isEmpty, !syncedTexts[index].isEmpty { continue }
 
+            archiveObserved(syncedTexts[index], index: index)
             syncedTexts[index] = diskText
             slots[index].text = diskText
             changed = true
