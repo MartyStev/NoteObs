@@ -143,6 +143,9 @@ public enum NotesVerificationSuite {
             VerificationCase(name: "typing with no reachable folder still lands in the mirror") { try await testTypingWithoutAReachableFolderStillLandsInTheMirror() },
             VerificationCase(name: "a watch stops even while its folder is still opening") { try await testMonitorStopsWhileASilentFolderIsBeingOpened() },
             VerificationCase(name: "the same folder under two spellings keeps one mirror") { try await testMirrorFollowsTheFolderNotItsSpelling() },
+            VerificationCase(name: "a burst of queued drafts preserves the last edit after cleanup") { try await testMirrorBurst() },
+            VerificationCase(name: "large Unicode notes only restyle the edited paragraph") { try await testUnicodeStyling() },
+            VerificationCase(name: "a slow folder probe cannot win a later selection") { try await testOverlappingOpens() },
             VerificationCase(name: "typing restyles only the line it touched") { try await testStylingRescansOnlyTheTouchedLine() },
             VerificationCase(name: "a replaced document or a new font restyles everything") { try await testStylingFallsBackToAFullPass() },
             VerificationCase(name: "deleting a link removes its styling") { try await testStylingDropsARemovedLink() },
@@ -150,6 +153,8 @@ public enum NotesVerificationSuite {
             VerificationCase(name: "the stored bookmark decides which folder opens") { try await testFolderResolutionPrefersTheBookmark() },
             VerificationCase(name: "folder access is released with the handle that took it") { try await testFolderAccessIsReleasedWithTheStore() },
             VerificationCase(name: "the note shortcuts are recognised once") { try await testShortcutKeysMapToSlotMoves() },
+            VerificationCase(name: "a legacy bookmark cannot override a newer path") { try await testFolderSelectionMigration() },
+            VerificationCase(name: "an older timeout cannot suspend a healthy folder") { try await testOutdatedTimeout() },
             VerificationCase(name: "settings survive a bundle identifier change") { try await testSettingsSurviveABundleIdentifierChange() },
             VerificationCase(name: "unwritten text survives the rename of the recovery directory") { try await testRecoveryDirectoryFollowsTheRename() },
             VerificationCase(name: "an unreadable slot file is reported, never read as an empty note") { try await testUnreadableSlotFileIsNotAnEmptyNote() },
@@ -167,6 +172,9 @@ public enum NotesVerificationSuite {
             VerificationCase(name: "declining competing drafts leaves other notes and files intact") { try await testDeclineCompetingDrafts() },
             VerificationCase(name: "quitting during slot creation only saves the local draft") { try await testQuitDuringSlotCreation() },
             VerificationCase(name: "a write refuses to replace a note that will not read") { try await testWriteRefusesAnUnreadableSlot() },
+            VerificationCase(name: "late refresh does not undo a newer refresh") { try await testOldRefreshCannotUndoNewerRead() },
+            VerificationCase(name: "a symbolic link and its target share draft history") { try await testSymlinkDraftScope() },
+            VerificationCase(name: "resolved migration conflicts never return") { try await testResolvedMigrationDoesNotRepeat() },
             VerificationCase(name: "a snapshot read before our write landed does not undo it") { try await testSlowSnapshotDoesNotUndoALandedWrite() },
             VerificationCase(name: "quitting never waits on a write the folder does not answer") { try await testQuittingDoesNotWaitOnAStalledWrite() },
             VerificationCase(name: "typing while a folder is being read never overwrites its notes") { try await testTypingDuringTheFirstReadIsNotWritten() },
@@ -664,7 +672,7 @@ public enum NotesVerificationSuite {
 
         let finished = ReadResult<Bool>()
         let began = Date()
-        let outcome: [SlotRead]? = await NotesViewModel.readWithinDeadline(deadlineNanoseconds: 150_000_000) {
+        let outcome: [SlotRead]? = await FolderSession.readWithinDeadline(deadlineNanoseconds: 150_000_000) {
             Thread.sleep(forTimeInterval: 0.6)
             let texts = store.loadSnapshot(count: 1)
             finished.set(true)
@@ -681,7 +689,7 @@ public enum NotesVerificationSuite {
         try vexpectEqual(finished.value, true, "the abandoned read did finish, out of the app's way")
 
         // A lost read must not take the folder with it: reads run beside each other, not behind.
-        let next = await NotesViewModel.readWithinDeadline(deadlineNanoseconds: 200_000_000) {
+        let next = await FolderSession.readWithinDeadline(deadlineNanoseconds: 200_000_000) {
             store.loadSnapshot(count: 1)
         }
         try vexpectEqual(next?.first, .text("on the folder"), "the next read of the same folder is not held up")
@@ -780,17 +788,82 @@ public enum NotesVerificationSuite {
         )
     }
 
+    static func testMirrorBurst() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = RecoveryStore(baseDirectory: root)
+        store.mirror(text: "other note", index: 1)
+        for i in 0..<500 { store.mirror(text: "before \(i)", index: 0) }
+        store.discard(index: 0)
+        for i in 0..<500 { store.mirror(text: "after \(i)", index: 0) }
+        store.settle()
+        let drafts = store.drafts()
+        try vexpectEqual(drafts[0]?.map(\.text), ["after 499"], "the later draft survived cleanup")
+        try vexpectEqual(drafts[1]?.map(\.text), ["other note"], "another note was unaffected")
+    }
+
+    static func testUnicodeStyling() async throws {
+        let font = NSFont.systemFont(ofSize: 13)
+        let prefix = String(repeating: "Заметка 👩‍💻\n", count: 15_000)
+        let storage = NSTextStorage(string: prefix + "🧭 https://example.com\nnext\nlast")
+        let tracker = MarkdownStylingTracker()
+        storage.delegate = tracker
+        _ = tracker.rangeToRestyle(in: storage.string as NSString, font: font, forcingFullPass: true)
+        let start = prefix.utf16.count
+        storage.replaceCharacters(in: NSRange(location: start, length: 2), with: "📍!")
+        let current = storage.string as NSString
+        let target = tracker.rangeToRestyle(in: current, font: font, forcingFullPass: false)
+        let paragraph = current.paragraphRange(for: NSRange(location: start, length: 0))
+        try vexpectEqual(target, paragraph, "emoji replacement restyles just one paragraph")
+        try vexpectEqual(MarkdownStyling.linkRanges(in: current, scanning: paragraph),
+                         [current.range(of: "https://example.com")], "UTF-16 link offset is absolute")
+        storage.replaceCharacters(in: NSRange(location: NSMaxRange(paragraph) - 1, length: 1), with: "")
+        let joined = storage.string as NSString
+        try vexpectEqual(tracker.rangeToRestyle(in: joined, font: font, forcingFullPass: false),
+                         joined.paragraphRange(for: NSRange(location: start, length: 0)), "joined line restyled")
+    }
+
+    static func testOverlappingOpens() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = FolderSession(readTimeout: 1_000_000_000)
+        let gate = OpeningGate()
+        let released = ReadResult<Bool>()
+        var replies: [String] = []
+        session.open({
+            gate.pause()
+            released.set(true)
+            throw NotesFileStoreError.folderMissing
+        }) { _ in replies.append("stale") }
+        try await gate.waitUntilPaused()
+        session.open({
+            try vexpect(!Thread.isMainThread, "cloud metadata must be read off the main thread")
+            return try FolderSelection(path: root.path, bookmark: nil).open()
+        }) { result in
+            if case .success(let opened) = result { replies.append(opened.store.folderURL.path) }
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while replies.isEmpty, Date() < deadline { try await Task.sleep(nanoseconds: 5_000_000) }
+        gate.resume()
+        while released.value == nil, Date() < deadline { try await Task.sleep(nanoseconds: 5_000_000) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        try vexpectEqual(replies, [root.path], "only the latest request can update the app")
+    }
+
     static func testStylingRescansOnlyTheTouchedLine() async throws {
         let font = NSFont.systemFont(ofSize: 13)
         let original = "open https://one.example now\na line being typed" as NSString
-        var tracker = MarkdownStylingTracker()
+        let tracker = MarkdownStylingTracker()
 
         guard let first = tracker.rangeToRestyle(in: original, font: font, forcingFullPass: false) else {
             throw VerificationFailure("a non-empty document needs a styling pass")
         }
         try vexpectEqual(first.length, original.length, "the first pass covers the whole document")
 
-        let typed = "open https://one.example now\na line being typed!" as NSString
+        let storage = NSTextStorage(string: original as String)
+        storage.delegate = tracker
+        storage.replaceCharacters(in: NSRange(location: original.length, length: 0), with: "!")
+        let typed = storage.string as NSString
         guard let second = tracker.rangeToRestyle(in: typed, font: font, forcingFullPass: false) else {
             throw VerificationFailure("typing needs a styling pass")
         }
@@ -807,7 +880,7 @@ public enum NotesVerificationSuite {
     static func testStylingFallsBackToAFullPass() async throws {
         let font = NSFont.systemFont(ofSize: 13)
         let line = String(repeating: "a", count: MarkdownStyling.fullPassChangeThreshold + 1_000) as NSString
-        var tracker = MarkdownStylingTracker()
+        let tracker = MarkdownStylingTracker()
         _ = tracker.rangeToRestyle(in: line, font: font, forcingFullPass: false)
 
         let rewritten = (String(repeating: "a", count: 2_500) + String(repeating: "b", count: line.length - 2_500)) as NSString
@@ -816,7 +889,7 @@ public enum NotesVerificationSuite {
         }
         try vexpectEqual(oversized.length, rewritten.length, "a change bigger than a line restyles the document")
 
-        var fontTracker = MarkdownStylingTracker()
+        let fontTracker = MarkdownStylingTracker()
         let short = "hello" as NSString
         _ = fontTracker.rangeToRestyle(in: short, font: font, forcingFullPass: false)
         let longer = "hello!" as NSString
@@ -825,7 +898,7 @@ public enum NotesVerificationSuite {
         }
         try vexpectEqual(afterFontChange.length, longer.length, "a new font restyles every character")
 
-        var forced = MarkdownStylingTracker()
+        let forced = MarkdownStylingTracker()
         _ = forced.rangeToRestyle(in: short, font: font, forcingFullPass: false)
         guard let explicit = forced.rangeToRestyle(in: longer, font: font, forcingFullPass: true) else {
             throw VerificationFailure("an explicit pass needs styling")
@@ -868,7 +941,7 @@ public enum NotesVerificationSuite {
         let font = NSFont.systemFont(ofSize: 13)
         let before = "read https://example.com/docs now" as NSString
         let storage = NSTextStorage(string: before as String)
-        var tracker = MarkdownStylingTracker()
+        let tracker = MarkdownStylingTracker()
 
         func restyle(_ text: NSString) {
             guard let target = tracker.rangeToRestyle(in: text, font: font, forcingFullPass: false) else { return }
@@ -881,14 +954,15 @@ public enum NotesVerificationSuite {
             )
         }
 
+        storage.delegate = tracker
         restyle(before)
         let head = before.range(of: "https://").location
         try vexpect(storage.attribute(.link, at: head, effectiveRange: nil) != nil, "the whole URL starts out a link")
 
         // The Enter key lands inside the URL; the editor carries the attributes of that run across.
-        let split = head + "https://example".count
-        let after = "read https://example.com\n/docs now" as NSString
+        let split = before.range(of: "/docs").location
         storage.replaceCharacters(in: NSRange(location: split, length: 0), with: "\n")
+        let after = storage.string as NSString
         try vexpect(
             storage.attribute(.link, at: after.range(of: "/docs").location, effectiveRange: nil) != nil,
             "the tail keeps the link it was written with"
@@ -1001,6 +1075,51 @@ public enum NotesVerificationSuite {
         try vexpect(CapturedKey(event: plainLetter) == nil, "plain typing reaches the editor")
     }
 
+    static func testFolderSelectionMigration() async throws {
+        let path = AppSettings.userDefaultsKey
+        let bookmark = AppSettings.bookmarkKey
+        let old = InMemorySettingsStore()
+        let recent = InMemorySettingsStore()
+        let current = InMemorySettingsStore()
+        old.set("/old", forKey: path)
+        old.set(Data([1, 2]), forKey: bookmark)
+        recent.set("/chosen", forKey: path)
+        _ = SettingsIdentityMigration.migrate(keys: [path, bookmark], from: [recent, old], to: current)
+        try vexpectEqual(current.string(forKey: path), "/chosen", "most recent domain won")
+        try vexpectEqual(current.data(forKey: bookmark), nil, "no unrelated bookmark imported")
+        current.set("/another", forKey: path)
+        _ = SettingsIdentityMigration.migrate(keys: [path, bookmark], from: [old], to: current)
+        try vexpectEqual(current.data(forKey: bookmark), nil, "path-only choice survived a relaunch")
+        let empty = InMemorySettingsStore()
+        _ = SettingsIdentityMigration.migrate(keys: [path, bookmark], from: [old], to: empty)
+        try vexpectEqual(empty.data(forKey: bookmark), Data([1, 2]), "a matching grant still migrates")
+    }
+
+    static func testOutdatedTimeout() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = NotesViewModel(recoveryBase: root.appendingPathComponent("recovery"), readTimeout: 250_000_000)
+        let store = try NotesFileStore(url: root)
+        await model.attachFileStore(store)
+        let gate = OpeningGate()
+        model.folderSession.snapshotReader = { _, count in
+            gate.pause()
+            return Array(repeating: .missing, count: count)
+        }
+        let slow = Task { await model.refreshFromDisk() }
+        try await gate.waitUntilPaused()
+        model.folderSession.snapshotReader = { $0.loadSnapshot(count: $1) }
+        await model.refreshFromDisk()
+        await slow.value
+        try vexpect(!model.isFolderStalled, "an older timeout did not suspend the folder")
+        await model.refreshFromDisk()
+        gate.resume()
+        try vexpect(!model.isFolderStalled, "an obsolete request did not park a healthy folder")
+        model.updateText("still saving")
+        model.flushPendingSaveSynchronously()
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "still saving", "writes remain enabled")
+    }
+
     static func testSettingsSurviveABundleIdentifierChange() async throws {
         let legacy = InMemorySettingsStore()
         let current = InMemorySettingsStore()
@@ -1111,7 +1230,7 @@ public enum NotesVerificationSuite {
         // Folder B does not answer: its first read outlasts the deadline, as a permission stall does.
         try "notes of B".write(to: slotB, atomically: true, encoding: .utf8)
         let answeredLate = ReadResult<Bool>()
-        viewModel.snapshotReader = { store, count in
+        viewModel.folderSession.snapshotReader = { store, count in
             if answeredLate.value == nil {
                 answeredLate.set(true)
                 Thread.sleep(forTimeInterval: 0.8)
@@ -1216,7 +1335,7 @@ public enum NotesVerificationSuite {
         viewModel.detachFileStore()
 
         let answeredLate = ReadResult<Bool>()
-        viewModel.snapshotReader = { store, count in
+        viewModel.folderSession.snapshotReader = { store, count in
             if answeredLate.value == nil {
                 answeredLate.set(true)
                 Thread.sleep(forTimeInterval: 0.8)
@@ -1402,6 +1521,69 @@ public enum NotesVerificationSuite {
         }
     }
 
+    static func testOldRefreshCannotUndoNewerRead() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = NotesViewModel(recoveryBase: root.appendingPathComponent("recovery"))
+        let store = try NotesFileStore(url: root)
+        try store.saveSynchronously(text: "original", index: 0)
+        await model.attachFileStore(store)
+        let gate = OpeningGate()
+        model.folderSession.snapshotReader = { store, count in
+            let snapshot = store.loadSnapshot(count: count)
+            gate.pause()
+            return snapshot
+        }
+        let older = Task { await model.refreshFromDisk() }
+        try await gate.waitUntilPaused()
+        try store.saveSynchronously(text: "external", index: 0)
+        model.folderSession.snapshotReader = { $0.loadSnapshot(count: $1) }
+        await model.refreshFromDisk()
+        gate.resume()
+        await older.value
+        try vexpectEqual(model.slots[0].text, "external", "late read undid the newer refresh")
+    }
+
+    static func testSymlinkDraftScope() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("real")
+        let alias = root.appendingPathComponent("shortcut")
+        let base = root.appendingPathComponent("recovery")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: folder)
+        let direct = RecoveryStore(baseDirectory: base, scopingTo: folder.path)
+        let linked = RecoveryStore(baseDirectory: base, scopingTo: alias.path)
+        linked.mirror(text: "new", index: 0)
+        linked.settle()
+        try vexpectEqual(direct.contents(ofSlotAt: 0), "new", "opening directly saw the alias draft")
+        // A 0.6.1 mirror used the alias name with the canonical path's digest.
+        let digest = direct.directoryURL.lastPathComponent.suffix(12)
+        let old = base.appendingPathComponent("shortcut-\(digest)")
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+        try "older".write(to: old.appendingPathComponent("slot2.md"), atomically: true, encoding: .utf8)
+        let reopened = RecoveryStore(baseDirectory: base, scopingTo: folder.path)
+        try vexpectEqual(reopened.contents(ofSlotAt: 1), "older", "0.6.1 scope was also discovered")
+    }
+
+    static func testResolvedMigrationDoesNotRepeat() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let legacy = root.appendingPathComponent("legacy")
+        let current = root.appendingPathComponent("current")
+        let old = RecoveryStore(baseDirectory: legacy, scopingTo: root.path)
+        let newer = RecoveryStore(baseDirectory: current, scopingTo: root.path)
+        let oldFile = old.directoryURL.appendingPathComponent("slot1.md")
+        try "stale".write(to: oldFile, atomically: true, encoding: .utf8)
+        let newFile = newer.directoryURL.appendingPathComponent("slot1.md")
+        try "new".write(to: newFile, atomically: true, encoding: .utf8)
+        RecoveryStore.adoptLegacyDirectory(legacy: legacy, current: current)
+        try vexpectEqual(newer.contents(ofSlotAt: 0), "new", "kept current version")
+        try FileManager.default.removeItem(at: newFile)
+        RecoveryStore.adoptLegacyDirectory(legacy: legacy, current: current)
+        try vexpectEqual(newer.contents(ofSlotAt: 0), nil, "resolved draft did not come back")
+    }
+
     static func testDeclineDuringSlotCreation() async throws {
         let root = try VerificationWorkspace.makeFolder()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1409,7 +1591,7 @@ public enum NotesVerificationSuite {
         try store.saveSynchronously(text: "original", index: 0)
         let model = NotesViewModel(recoveryBase: root.appendingPathComponent("recovery"))
         let gate = OpeningGate()
-        model.slotFileCreator = { store, count in
+        model.folderSession.slotFileCreator = { store, count in
             gate.pause()
             store.ensureSlotFiles(count: count)
         }
@@ -1437,7 +1619,7 @@ public enum NotesVerificationSuite {
         let model = NotesViewModel(recoveryBase: base, readTimeout: 300_000_000)
         let first = OpeningGate()
         let second = OpeningGate()
-        model.snapshotReader = { store, count in
+        model.folderSession.snapshotReader = { store, count in
             if store.folderURL == folderA { first.pause() } else { second.pause() }
             return store.loadSnapshot(count: count)
         }
@@ -1468,7 +1650,7 @@ public enum NotesVerificationSuite {
         try "older draft".write(to: old.directoryURL.appendingPathComponent("slot1.md"), atomically: true, encoding: .utf8)
         let model = NotesViewModel(recoveryBase: base)
         let gate = OpeningGate()
-        model.snapshotReader = { store, count in
+        model.folderSession.snapshotReader = { store, count in
             gate.pause()
             return store.loadSnapshot(count: count)
         }
@@ -1508,7 +1690,7 @@ public enum NotesVerificationSuite {
 
         let model = NotesViewModel(recoveryBase: base)
         let gate = OpeningGate()
-        model.snapshotReader = { store, count in
+        model.folderSession.snapshotReader = { store, count in
             gate.pause()
             return store.loadSnapshot(count: count)
         }
@@ -1537,7 +1719,7 @@ public enum NotesVerificationSuite {
         try store.saveSynchronously(text: "original", index: 0)
         let model = NotesViewModel(recoveryBase: base)
         let gate = OpeningGate()
-        model.slotFileCreator = { _, _ in gate.pause() }
+        model.folderSession.slotFileCreator = { _, _ in gate.pause() }
         let opening = Task { await model.attachFileStore(store) }
         try await gate.waitUntilPaused()
         model.updateText("early draft")
@@ -1586,7 +1768,7 @@ public enum NotesVerificationSuite {
         await viewModel.attachFileStore(try NotesFileStore(path: folder.path))
 
         // A read that takes its snapshot at once but answers late, as a busy provider does.
-        viewModel.snapshotReader = { store, count in
+        viewModel.folderSession.snapshotReader = { store, count in
             let snapshot = store.loadSnapshot(count: count)
             Thread.sleep(forTimeInterval: 0.9)
             return snapshot
@@ -1637,7 +1819,7 @@ public enum NotesVerificationSuite {
 
         // A synced folder that takes longer to read than the editor's debounce.
         let viewModel = NotesViewModel(recoveryBase: recoveryBase, readTimeout: 3_000_000_000)
-        viewModel.snapshotReader = { store, count in
+        viewModel.folderSession.snapshotReader = { store, count in
             Thread.sleep(forTimeInterval: 0.9)
             return store.loadSnapshot(count: count)
         }
@@ -1693,7 +1875,7 @@ public enum NotesVerificationSuite {
         await viewModel.attachFileStore(try NotesFileStore(path: folder.path))
 
         try "edited on another Mac".write(to: VerificationWorkspace.slotURL(folder, 1), atomically: true, encoding: .utf8)
-        viewModel.snapshotReader = { store, count in
+        viewModel.folderSession.snapshotReader = { store, count in
             let snapshot = store.loadSnapshot(count: count)
             Thread.sleep(forTimeInterval: 0.5)
             return snapshot
@@ -1742,7 +1924,7 @@ public enum NotesVerificationSuite {
         let viewModel = NotesViewModel(recoveryBase: recoveryBase, readTimeout: 200_000_000)
         let reads = ReadResult<Bool>()          // set by the first read, i.e. "it was asked once"
         let secondRead = ReadResult<Bool>()
-        viewModel.snapshotReader = { store, count in
+        viewModel.folderSession.snapshotReader = { store, count in
             if reads.value == nil {
                 reads.set(true)
                 Thread.sleep(forTimeInterval: 0.7)   // the permission prompt, answered late
@@ -1866,11 +2048,10 @@ public enum NotesVerificationSuite {
             "owed text",
             "the newer mirror is untouched"
         )
-        try vexpectEqual(
-            try VerificationWorkspace.read(legacy.appendingPathComponent("slot1.md")),
-            "stale",
-            "a mirror that could not move is kept, not deleted"
-        )
+        let archive = current.appendingPathComponent(".legacy-conflicts")
+        let archived = try FileManager.default.contentsOfDirectory(at: archive, includingPropertiesForKeys: nil)
+        try vexpectEqual(archived.count, 1, "one conflict was archived")
+        try vexpectEqual(try VerificationWorkspace.read(archived[0]), "stale", "the old text remains recoverable")
         try vexpect(!FileManager.default.fileExists(atPath: legacyScope.path), "an emptied scope is cleaned up")
     }
 }

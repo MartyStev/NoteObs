@@ -4,6 +4,7 @@ import SwiftUI
 
 enum NotesFolderState {
     case unconfigured
+    case opening
     case available
     case inaccessible
     /// The folder is known and selected, but macOS has not answered a single read from it: the
@@ -173,17 +174,9 @@ final class AppSettings: ObservableObject {
         // Before any read below: a renamed bundle id starts with an empty preferences domain.
         SettingsIdentityMigration.migrate(keys: Self.persistedKeys, to: UserDefaultsStore.standard)
 
-        var resolvedPath = ""
-        var initialFolderState: NotesFolderState = .unconfigured
-
-        if let url = Self.resolveFolderURL() {
-            resolvedPath = url.path
-            // Until a store actually opens the folder, "inaccessible" is the honest answer.
-            initialFolderState = .inaccessible
-        }
-
-        notesFolderPath = resolvedPath
-        folderState = initialFolderState
+        let path = UserDefaults.standard.string(forKey: Self.userDefaultsKey) ?? ""
+        notesFolderPath = path
+        folderState = path.isEmpty && UserDefaults.standard.data(forKey: Self.bookmarkKey) == nil ? .unconfigured : .opening
 
         if let stored = UserDefaults.standard.array(forKey: Self.themeColorKey) as? [Double],
            let color = Self.decodeColor(stored) {
@@ -226,7 +219,7 @@ final class AppSettings: ObservableObject {
     }
 
     var hasFolderSelection: Bool {
-        !notesFolderPath.isEmpty
+        !notesFolderPath.isEmpty || UserDefaults.standard.data(forKey: Self.bookmarkKey) != nil
     }
 
     var isFolderReady: Bool {
@@ -247,10 +240,10 @@ final class AppSettings: ObservableObject {
 
     /// Set by the app container: re-runs the folder opening, for after access has been granted
     /// in System Settings.
-    var folderRetryHandler: (() -> Void)?
+    var folderRetryHandler: ((URL?) -> Void)?
 
     func retryFolderAccess() {
-        folderRetryHandler?()
+        folderRetryHandler?(nil)
     }
 
     func promptForFolder() {
@@ -271,36 +264,24 @@ final class AppSettings: ObservableObject {
         panel.begin { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
 
-            // The bookmark replaces the old one even when it cannot be created, so a folder change
-            // never leaves the previous grant behind.
-            NotesFolderResolver.storeBookmark(
-                for: url,
-                store: UserDefaultsStore.standard,
-                pathKey: Self.userDefaultsKey,
-                bookmarkKey: Self.bookmarkKey
-            )
             guard let self else { return }
-            // Picking the folder already in use is how access gets confirmed, but the path does not
-            // change, so the folder publisher stays silent: reopen it explicitly.
-            let isSameFolder = self.notesFolderPath == url.path
+            // Persist the choice immediately, before the system has answered the bookmark request.
+            UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
             self.notesFolderPath = url.path
-            if isSameFolder {
-                self.retryFolderAccess()
-            }
+            self.folderRetryHandler?(url)
         }
     }
 
-    /// The folder to open: the stored bookmark wins, because it is the one carrying access.
-    func folderURLForAccess() -> URL? {
-        Self.resolveFolderURL()
+    func folderSelection(picked: URL?) -> FolderSelection {
+        FolderSelection(path: notesFolderPath, bookmark: UserDefaults.standard.data(forKey: Self.bookmarkKey), picked: picked)
     }
 
-    static func resolveFolderURL(store: SettingsStore = UserDefaultsStore.standard) -> URL? {
-        NotesFolderResolver.folderURL(
-            store: store,
-            pathKey: userDefaultsKey,
-            bookmarkKey: bookmarkKey
-        )
+    func didOpen(_ folder: OpenedFolder) {
+        if let data = folder.updatedBookmark {
+            UserDefaults.standard.set(data, forKey: Self.bookmarkKey)
+        }
+        notesFolderPath = folder.store.folderURL.path
+        folderState = .available
     }
 
     func openFolderInFinder() {

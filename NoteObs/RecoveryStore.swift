@@ -24,17 +24,29 @@ struct RecoveryStore: Sendable {
     private static let ioQueue = DispatchQueue(label: "NoteObs.RecoveryStore", qos: .utility)
 
     init(baseDirectory: URL = RecoveryStore.defaultDirectoryURL(), scopingTo folderPath: String? = nil) {
-        let primary = folderPath.map {
-            RecoveryStore.scopeDirectory(base: baseDirectory, path: $0, key: NotesFolderIdentity.key(for: $0))
-        } ?? baseDirectory
-        let legacy: [URL]
-        if let folderPath {
-            legacy = NotesFolderIdentity.allKeys(for: folderPath)
-                .dropFirst()
-                .map { RecoveryStore.scopeDirectory(base: baseDirectory, path: folderPath, key: $0) }
-                .filter { $0 != primary }
-        } else {
-            legacy = []
+        self.init(baseDirectory: baseDirectory, identity: folderPath.map(NotesFolderIdentity.init(path:)))
+    }
+
+    init(baseDirectory: URL, identity: NotesFolderIdentity?) {
+        let primary = identity.map { Self.scopeDirectory(base: baseDirectory, key: $0.canonical) } ?? baseDirectory
+        var legacy: [URL] = []
+        if let identity {
+            if identity.raw != identity.canonical {
+                legacy.append(Self.scopeDirectory(base: baseDirectory, key: identity.raw))
+            }
+            // 0.6.1 combined a resolved hash with the name of the symlink. The link may no
+            // longer exist, so discover its scope using that same hash in our local tree.
+            let suffix = primary.lastPathComponent.suffix(13)
+            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+            let children = (try? FileManager.default.contentsOfDirectory(
+                at: baseDirectory, includingPropertiesForKeys: Array(keys)
+            )) ?? []
+            for child in children where child.lastPathComponent.hasSuffix(suffix) {
+                guard child.lastPathComponent != primary.lastPathComponent,
+                      let values = try? child.resourceValues(forKeys: keys),
+                      values.isDirectory == true, values.isSymbolicLink == false else { continue }
+                legacy.append(child)
+            }
         }
         self.baseDirectory = baseDirectory
         self.directoryURL = primary
@@ -55,7 +67,7 @@ struct RecoveryStore: Sendable {
     /// Builds before the rename to NoteObs kept their mirrors under `Application Support/TotClone`.
     /// A mirror still sitting there is text a folder is owed, so it is merged into the new tree even
     /// when that tree already exists: every mirror the new tree lacks moves over, and a mirror the new
-    /// tree already has stays where it is — the new one is newer, and the old one is never deleted.
+    /// tree already has is archived outside the set of drafts read at launch.
     ///
     /// Answers how many entries were moved.
     @discardableResult
@@ -90,7 +102,16 @@ struct RecoveryStore: Sendable {
             } else if isDirectory(from), isDirectory(to) {
                 moved += merge(from: from, into: to)
             } else {
-                log.notice("Kept legacy mirror \(from.path, privacy: .public): a newer one already exists")
+                // Moving the conflict out of the input tree prevents the next launch from
+                // importing it again once the user has resolved the current version.
+                let archive = destination.appendingPathComponent(".legacy-conflicts", isDirectory: true)
+                do {
+                    try fileManager.createDirectory(at: archive, withIntermediateDirectories: true)
+                    let target = archive.appendingPathComponent("\(UUID().uuidString)-\(name)")
+                    try fileManager.moveItem(at: from, to: target)
+                } catch {
+                    log.error("Cannot archive legacy draft: \(error.localizedDescription, privacy: .public)")
+                }
             }
         }
         // Only an emptied directory goes; anything left behind stays readable on disk.
@@ -117,10 +138,10 @@ struct RecoveryStore: Sendable {
         RecoveryStore(baseDirectory: baseDirectory, scopingTo: folderPath)
     }
 
-    private static func scopeDirectory(base: URL, path: String, key: String) -> URL {
+    private static func scopeDirectory(base: URL, key: String) -> URL {
         let digest = SHA256.hash(data: Data(key.utf8))
         let fingerprint = digest.prefix(6).map { String(format: "%02x", $0) }.joined()
-        let name = URL(fileURLWithPath: path).lastPathComponent
+        let name = (key as NSString).lastPathComponent
         return base.appendingPathComponent("\(name.isEmpty ? "folder" : name)-\(fingerprint)", isDirectory: true)
     }
 
@@ -141,26 +162,54 @@ struct RecoveryStore: Sendable {
         directoryURL.appendingPathComponent("slot\(index + 1)-\(sessionID.uuidString).md")
     }
 
-    /// Retire the older copies only after the replacement has been written successfully. This
-    /// keeps the chosen version recoverable even if the app exits before the cloud write lands.
+    private struct PendingMirror: Sendable {
+        let id = UUID()
+        var text: String
+    }
+
+    private static let queued = OSAllocatedUnfairLock(initialState: [URL: PendingMirror]())
+
+    /// Keep a single queued snapshot of each draft. A writer already on disk finishes normally.
+    /// A recovery decision always gets its own operation so its cleanup cannot be skipped.
     func mirror(text: String, index: Int, replacing previous: [URL] = []) {
         let url = fileURL(for: index)
-        Self.ioQueue.async {
-            do {
-                do {
-                    try text.write(to: url, atomically: true, encoding: .utf8)
-                } catch {
-                    try FileManager.default.createDirectory(
-                        at: url.deletingLastPathComponent(), withIntermediateDirectories: true
-                    )
-                    try text.write(to: url, atomically: true, encoding: .utf8)
-                }
-                for old in previous where old != url {
-                    try? FileManager.default.removeItem(at: old)
-                }
-            } catch {
-                RecoveryStore.log.error("Cannot mirror \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        Self.queued.withLock { pending in
+            if !previous.isEmpty {
+                pending[url] = nil
+                Self.ioQueue.async { Self.write(text, to: url, replacing: previous) }
+                return
             }
+            if pending[url] != nil {
+                pending[url]?.text = text
+                return
+            }
+            let entry = PendingMirror(text: text)
+            pending[url] = entry
+            Self.ioQueue.async { [id = entry.id] in
+                let latest: String? = Self.queued.withLock { items in
+                    guard items[url]?.id == id else { return nil }
+                    return items.removeValue(forKey: url)?.text
+                }
+                if let latest { Self.write(latest, to: url, replacing: []) }
+            }
+        }
+    }
+
+    private static func write(_ text: String, to url: URL, replacing previous: [URL]) {
+        do {
+            do {
+                try text.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                try FileManager.default.createDirectory(
+                    at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+                )
+                try text.write(to: url, atomically: true, encoding: .utf8)
+            }
+            for old in previous where old != url {
+                try? FileManager.default.removeItem(at: old)
+            }
+        } catch {
+            RecoveryStore.log.error("Cannot mirror \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -170,9 +219,10 @@ struct RecoveryStore: Sendable {
 
     func discard(files: [URL]) {
         guard !files.isEmpty else { return }
-        Self.ioQueue.async {
-            for url in files {
-                try? FileManager.default.removeItem(at: url)
+        Self.queued.withLock { pending in
+            for url in files { pending[url] = nil }
+            Self.ioQueue.async {
+                for url in files { try? FileManager.default.removeItem(at: url) }
             }
         }
     }

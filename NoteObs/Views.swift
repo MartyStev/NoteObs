@@ -389,6 +389,7 @@ struct MarkdownTextView: NSViewRepresentable {
 
         let textView = NSTextViewCustom()
         textView.delegate = context.coordinator
+        textView.textStorage?.delegate = context.coordinator.stylingTracker
         textView.isRichText = false
         textView.allowsUndo = true
         textView.isAutomaticLinkDetectionEnabled = true
@@ -467,7 +468,7 @@ struct MarkdownTextView: NSViewRepresentable {
     class Coordinator: NSObject, NSTextViewDelegate {
         var parent: MarkdownTextView
         weak var textView: NSTextViewCustom?
-        private var stylingTracker = MarkdownStylingTracker()
+        let stylingTracker = MarkdownStylingTracker()
 
         init(_ parent: MarkdownTextView) {
             self.parent = parent
@@ -705,6 +706,7 @@ struct EmptyFolderStateView: View {
 
     private var title: String {
         switch settings.folderState {
+        case .opening: return "Проверяем доступ к папке…"
         case .unconfigured: return "Папка с заметками не выбрана"
         case .available: return ""
         case .awaitingAccess: return ""
@@ -715,6 +717,7 @@ struct EmptyFolderStateView: View {
 
     private var message: String {
         switch settings.folderState {
+        case .opening: return "Если папка не отвечает, можно выбрать другую."
         case .unconfigured: return "Выберите папку в настройках."
         case .available: return ""
         case .awaitingAccess: return "macOS ещё не разрешила доступ к папке."
@@ -725,6 +728,7 @@ struct EmptyFolderStateView: View {
 
     private var buttonTitle: String {
         switch settings.folderState {
+        case .opening: return "Выбрать другую папку"
         case .unconfigured: return "Выбрать папку"
         case .available: return ""
         case .awaitingAccess: return "Выбрать папку заново"

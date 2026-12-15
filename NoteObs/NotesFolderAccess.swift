@@ -66,22 +66,18 @@ struct UserDefaultsStore: SettingsStore {
 /// where a stored path says `/var/...`, and the two strings have to be known as the same folder:
 /// the app decides "this is the folder we were suspended on" and files the unwritten-text mirrors
 /// by this key, so an unresolved spelling would hide a folder's own recovery from itself.
-enum NotesFolderIdentity {
+struct NotesFolderIdentity: Sendable {
+    let raw: String
+    let canonical: String
+
+    init(path: String) {
+        raw = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
+        canonical = FileManager.default.fileExists(atPath: raw)
+            ? (raw as NSString).resolvingSymlinksInPath : raw
+    }
+
     static func key(for path: String) -> String {
-        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
-        return resolvingSymlinks(of: standardized) ?? standardized
-    }
-
-    /// Every key this folder can be named by, newest spelling first.
-    static func allKeys(for path: String) -> [String] {
-        let raw = URL(fileURLWithPath: path).standardizedFileURL.path
-        guard let resolved = resolvingSymlinks(of: raw), resolved != raw else { return [raw] }
-        return [resolved, raw]
-    }
-
-    private static func resolvingSymlinks(of path: String) -> String? {
-        guard FileManager.default.fileExists(atPath: path) else { return nil }
-        return (path as NSString).resolvingSymlinksInPath
+        NotesFolderIdentity(path: path).canonical
     }
 }
 
@@ -90,27 +86,10 @@ enum NotesFolderIdentity {
 /// grant; the path is the fallback for setups saved before bookmarks existed.
 enum NotesFolderResolver {
     static func folderURL(store: SettingsStore, pathKey: String, bookmarkKey: String) -> URL? {
-        let storedPath = store.string(forKey: pathKey) ?? ""
-        guard let data = store.data(forKey: bookmarkKey) else {
-            return url(for: storedPath)
-        }
-
-        var isStale = false
-        guard let bookmarked = try? URL(
-            resolvingBookmarkData: data,
-            options: [],
-            relativeTo: nil,
-            bookmarkDataIsStale: &isStale
-        ) else {
-            return url(for: storedPath)
-        }
-
-        if isStale {
-            refreshBookmark(for: bookmarked, store: store, bookmarkKey: bookmarkKey)
-        }
-        // A bookmark can point at a folder that has since gone away; the stored path is the older,
-        // possibly still usable answer.
-        return FileManager.default.fileExists(atPath: bookmarked.path) ? bookmarked : url(for: storedPath)
+        let selection = FolderSelection(path: store.string(forKey: pathKey) ?? "", bookmark: store.data(forKey: bookmarkKey))
+        guard let resolved = selection.resolve() else { return nil }
+        if let updated = resolved.updatedBookmark { store.set(updated, forKey: bookmarkKey) }
+        return resolved.url
     }
 
     /// Remembers a folder the user picked. The security-scoped form is preferred; a plain bookmark
@@ -135,13 +114,37 @@ enum NotesFolderResolver {
         }
         return try? url.bookmarkData()
     }
+}
 
-    private static func refreshBookmark(for url: URL, store: SettingsStore, bookmarkKey: String) {
-        guard let data = bookmarkData(for: url) else { return }
-        store.set(data, forKey: bookmarkKey)
+/// Snapshot the selected folder on the main actor. Resolving a bookmark, requesting a grant and
+/// probing a cloud folder can all block. The worker must never write an old choice to preferences.
+struct FolderSelection: Sendable {
+    let path: String
+    let bookmark: Data?
+    var picked: URL?
+
+    func resolve() -> (url: URL, updatedBookmark: Data?)? {
+        if let picked {
+            return (picked, NotesFolderResolver.bookmarkData(for: picked))
+        }
+        var stale = false
+        if let bookmark,
+           let url = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale),
+           FileManager.default.fileExists(atPath: url.path) {
+            return (url, stale ? NotesFolderResolver.bookmarkData(for: url) : nil)
+        }
+        guard !path.isEmpty else { return nil }
+        return (URL(fileURLWithPath: path, isDirectory: true), nil)
     }
 
-    private static func url(for path: String) -> URL? {
-        path.isEmpty ? nil : URL(fileURLWithPath: path, isDirectory: true)
+    func open() throws -> OpenedFolder {
+        guard let resolved = resolve() else { throw NotesFileStoreError.folderMissing }
+        let store = try NotesFileStore(url: resolved.url, securingAccess: true)
+        return OpenedFolder(store: store, updatedBookmark: resolved.updatedBookmark)
     }
+}
+
+struct OpenedFolder: Sendable {
+    let store: NotesFileStore
+    let updatedBookmark: Data?
 }

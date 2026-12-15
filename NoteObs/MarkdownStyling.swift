@@ -15,7 +15,10 @@ enum MarkdownStyling {
     /// Link spans inside `range`, whose attributes are the only ones this app derives from content.
     static func linkRanges(in text: NSString, scanning range: NSRange) -> [NSRange] {
         guard range.length > 0, let regex = linkRegex else { return [] }
-        return regex.matches(in: text as String, range: range).map(\.range)
+        let fragment = text.substring(with: range)
+        return regex.matches(in: fragment, range: NSRange(location: 0, length: range.length)).map {
+            NSRange(location: range.location + $0.range.location, length: $0.range.length)
+        }
     }
 
     /// Re-attributes `target`: plain colour and font first, then the links found inside it. Old link
@@ -40,65 +43,44 @@ enum MarkdownStyling {
         }
         textStorage.endEditing()
     }
-
-    /// The UTF-16 span where `current` differs from `previous`.
-    static func changedRange(in current: NSString, previous: NSString) -> NSRange {
-        let shared = min(current.length, previous.length)
-        var prefix = 0
-        while prefix < shared, current.character(at: prefix) == previous.character(at: prefix) {
-            prefix += 1
-        }
-        var suffix = 0
-        while suffix < shared - prefix,
-              current.character(at: current.length - 1 - suffix) == previous.character(at: previous.length - 1 - suffix) {
-            suffix += 1
-        }
-        return NSRange(location: prefix, length: max(0, current.length - prefix - suffix))
-    }
-
-    /// Whether a change moved a line break, which is the one edit whose effect reaches past the
-    /// paragraph it touched: splitting a line strands the tail of a URL in the paragraph after it.
-    static func spansLineBreak(in current: NSString, previous: NSString, changed: NSRange) -> Bool {
-        if changed.length > 0, current.substring(with: changed).contains("\n") { return true }
-        let removed = max(0, previous.length - current.length + changed.length)
-        guard removed > 0, changed.location < previous.length else { return false }
-        let range = NSRange(location: changed.location, length: min(removed, previous.length - changed.location))
-        return previous.substring(with: range).contains("\n")
-    }
 }
 
-/// Remembers what was styled last so a keystroke re-attributes one line instead of the document.
-struct MarkdownStylingTracker {
-    private var styledText: String?
+/// TextKit reports the changed UTF-16 span while it processes each edit. Retain the range until
+/// textDidChange instead of diffing two complete strings on every keystroke.
+final class MarkdownStylingTracker: NSObject, NSTextStorageDelegate {
     private var styledFont: NSFont?
+    private var pending: NSRange?
+    private var multipleEdits = false
 
-    /// The range to re-attribute; nil only for an empty document, where there is nothing to style.
-    /// Calling this records the new state, so it must only be used when the caller really styles.
-    mutating func rangeToRestyle(in text: NSString, font: NSFont, forcingFullPass: Bool) -> NSRange? {
-        let fullRange = NSRange(location: 0, length: text.length)
-        if fullRange.length == 0 {
-            styledText = ""
+    func textStorage(
+        _ textStorage: NSTextStorage,
+        willProcessEditing editedMask: NSTextStorageEditActions,
+        range editedRange: NSRange,
+        changeInLength delta: Int
+    ) {
+        // Attribute fixing can expand the reported range by didProcessEditing.
+        guard editedMask.contains(.editedCharacters) else { return }
+        // IME composition and grouped edits can invalidate offsets from an earlier notification.
+        if pending != nil { multipleEdits = true }
+        pending = editedRange
+    }
+
+    func rangeToRestyle(in text: NSString, font: NSFont, forcingFullPass: Bool) -> NSRange? {
+        defer {
             styledFont = font
-            return nil
+            pending = nil
+            multipleEdits = false
         }
+        guard text.length > 0 else { return nil }
+        let full = NSRange(location: 0, length: text.length)
+        guard !forcingFullPass, !multipleEdits, font == styledFont,
+              let range = pending, range.location <= text.length,
+              range.length <= text.length - range.location,
+              range.length <= MarkdownStyling.fullPassChangeThreshold else { return full }
 
-        guard !forcingFullPass, styledFont == font, let previous = styledText else {
-            styledText = text as String
-            styledFont = font
-            return fullRange
-        }
-
-        let changed = MarkdownStyling.changedRange(in: text, previous: previous as NSString)
-        var target = text.paragraphRange(for: changed)
-        if MarkdownStyling.spansLineBreak(in: text, previous: previous as NSString, changed: changed) {
-            let after = NSRange(location: min(NSMaxRange(changed), text.length), length: 0)
-            target = NSUnionRange(target, text.paragraphRange(for: after))
-        }
-        if target.length > MarkdownStyling.fullPassChangeThreshold {
-            target = fullRange
-        }
-        styledText = text as String
-        styledFont = font
-        return target
+        // Include the paragraph at the end of an insertion. A newline may have split a link,
+        // leaving its old attributes on the second half. A deletion can join two paragraphs.
+        let end = NSRange(location: NSMaxRange(range), length: 0)
+        return NSUnionRange(text.paragraphRange(for: range), text.paragraphRange(for: end))
     }
 }

@@ -14,7 +14,10 @@ public final class FileWriteQueue: Sendable {
     /// One queue per folder, shared by every store opened on it: reopening a folder must not let a
     /// new store's write race an old store's write to the same file. Guarded by `lock`.
     static func shared(for folderURL: URL) -> FileWriteQueue {
-        let key = NotesFolderIdentity.key(for: folderURL.path)
+        shared(key: NotesFolderIdentity.key(for: folderURL.path))
+    }
+
+    static func shared(key: String) -> FileWriteQueue {
         lock.lock()
         defer { lock.unlock() }
         if let existing = byFolder[key] { return existing }
@@ -67,6 +70,7 @@ public enum SlotRead: Sendable, Equatable {
 
 public struct NotesFileStore: Sendable {
     public let folderURL: URL
+    let identity: NotesFolderIdentity
     private let writeQueue: FileWriteQueue
     private let securityScope: SecurityScope
 
@@ -91,7 +95,9 @@ public struct NotesFileStore: Sendable {
         }
         self.folderURL = url
         self.securityScope = scope
-        self.writeQueue = writeQueue ?? FileWriteQueue.shared(for: url)
+        let identity = NotesFolderIdentity(path: url.path)
+        self.identity = identity
+        self.writeQueue = writeQueue ?? FileWriteQueue.shared(key: identity.canonical)
     }
 
     public init(path: String, writeQueue: FileWriteQueue? = nil) throws {

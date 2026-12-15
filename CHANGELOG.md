@@ -2,6 +2,20 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match `CFBundleShortVersionString`.
 
+## [0.7] — 2026-12-15
+
+### Fixed
+- A late refresh can no longer roll back a newer result or disconnect a folder that already answered.
+- Opening a folder through a symbolic link and opening its target now find the same recovery drafts, including drafts created through a differently named link in 0.6.1.
+- When a legacy draft conflicts with a file of the same name, the old copy is kept in `.legacy-conflicts` and stays out of future recovery prompts.
+- Settings migration keeps each folder path and its bookmark together. An older bookmark cannot override a newer path.
+
+### Changed
+- Bookmark resolution and folder checks run off the main thread. You can pick another folder while waiting for a slow one.
+- Folder reads and per-note saves now have separate coordinators. Write timers start when a write actually begins.
+- The editor uses TextKit's edit ranges to update link styling. Local recovery combines queued edits to the same draft.
+- Eight new regression checks cover ordering, folder selection, recovery, migration and editing large Unicode notes.
+
 ## [0.6.1] — 2026-12-15
 
 ### Fixed

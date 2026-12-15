@@ -54,7 +54,7 @@ The note shortcuts only act inside the NoteObs panel and window, not in Settings
 
 A cloud folder behaves differently from a local disk: access may wait for a macOS permission prompt, a file may not be downloaded yet, the provider may stall on a write, and a newer version may arrive from another Mac. NoteObs is built for exactly that:
 
-- **Every change is backed up first.** Until the folder confirms a write, a copy of the text lives in `~/Library/Application Support/NoteObs/recovery`, outside the cloud folder, so a sync conflict or rollback can't erase the only copy. If the app quits before the folder took the text, NoteObs offers to restore it on the next launch.
+- **Unsaved text has a local backup.** Changes are queued in `~/Library/Application Support/NoteObs/recovery`, outside the cloud folder. Rapid edits to the same draft share a pending write that keeps the latest text. If the app quits before the folder took the text, NoteObs offers to restore it on the next launch.
 - **Nothing is written over an existing note until the folder has loaded.** Text typed while a note is loading stays in a separate draft. If more than one draft survived, you can review the versions and choose one to restore or keep the folder copy. This decision discards the other drafts for that note.
 - **Edits from elsewhere are not overwritten.** If a note changed on another Mac and was left untouched here, the version in the folder wins.
 - **An unreadable file never turns into an empty note.** If a file exists but can't be read (not UTF-8, not downloaded yet), writing to the folder stops, and NoteObs offers to open the folder in Finder and check again.
@@ -88,7 +88,9 @@ make icon          # redraw the icon, Assets/AppIcon.icns
 
 | File | Responsibility |
 |---|---|
-| `NotesViewModel.swift` | Notes, per-note delayed writes, retries, reconciliation with the folder |
+| `NotesViewModel.swift` | Editor state, reconciling notes with the folder and recovery choices |
+| `FolderSession.swift` | Background folder checks, read ordering, timeouts and late answers |
+| `SaveCoordinator.swift` | Per-note delayed writes, retries, stall indicators and flushing before exit |
 | `NotesFileStore.swift` | Reading and writing `slotN.md`, the per-folder write queue, protection for unreadable files |
 | `RecoveryStore.swift` | Backups of unconfirmed text, and carrying them over from earlier builds |
 | `NotesExternalChangeMonitor.swift` | Watching the files for outside changes |

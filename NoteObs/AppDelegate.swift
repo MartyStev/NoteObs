@@ -24,7 +24,6 @@ final class AppContainer {
     let settings = AppSettings()
     let windowState = WindowState()
 
-    private var folderCancellable: AnyCancellable?
     private var recoveryCancellable: AnyCancellable?
     private let shortcuts = NoteShortcutMonitor()
     private var isShowingFolderAlert = false
@@ -40,24 +39,18 @@ final class AppContainer {
             self?.handleStalledFolder()
         }
         viewModel.folderAnsweredHandler = { [weak self] in
+            guard self?.settings.folderState != .opening else { return }
             self?.configureFileStore()
         }
         viewModel.folderUnreadableHandler = { [weak self] slotIndices in
             self?.handleUnreadableSlots(slotIndices)
         }
-        settings.folderRetryHandler = { [weak self] in
-            self?.configureFileStore()
+        settings.folderRetryHandler = { [weak self] picked in
+            self?.configureFileStore(picked: picked)
         }
 
         shortcuts.start(viewModel: viewModel)
-
-        // A @Published property hands its current value to a new subscriber, so this also opens the
-        // folder an earlier run saved. Calling configureFileStore() here as well would open it twice.
-        folderCancellable = settings.$notesFolderPath
-            .removeDuplicates()
-            .sink { [weak self] _ in
-                self?.configureFileStore()
-            }
+        configureFileStore()
 
         // Text a previous session could not write is the user's call, not ours: ask, never merge
         // it into a note or throw it away silently.
@@ -73,22 +66,26 @@ final class AppContainer {
         shortcuts.isNotesWindow = isNotesWindow
     }
 
-    private func configureFileStore() {
-        guard let url = settings.folderURLForAccess() else {
+    private func configureFileStore(picked: URL? = nil) {
+        guard settings.hasFolderSelection else {
             viewModel.detachFileStore()
             settings.setFolderState(.unconfigured)
             return
         }
-        do {
-            // The URL may carry a security scope; the store releases it again when it is dropped.
-            let store = try NotesFileStore(url: url, securingAccess: true)
-            settings.setFolderState(.available)
-            // Reading the folder happens off the main actor, so this cannot block first paint.
-            Task { await viewModel.attachFileStore(store) }
-        } catch {
-            viewModel.detachFileStore()
-            settings.setFolderState(.inaccessible)
-            handleInvalidFolder()
+        let selection = settings.folderSelection(picked: picked)
+        viewModel.suspendFileStore()
+        settings.setFolderState(.opening)
+        viewModel.folderSession.open({ try selection.open() }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let folder):
+                self.settings.didOpen(folder)
+                await self.viewModel.attachFileStore(folder.store)
+            case .failure:
+                self.viewModel.detachFileStore()
+                self.settings.setFolderState(.inaccessible)
+                self.handleInvalidFolder()
+            }
         }
     }
 
