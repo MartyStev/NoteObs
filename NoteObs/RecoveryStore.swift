@@ -124,51 +124,81 @@ struct RecoveryStore: Sendable {
         return base.appendingPathComponent("\(name.isEmpty ? "folder" : name)-\(fingerprint)", isDirectory: true)
     }
 
-    func fileURL(for index: Int) -> URL {
-        directoryURL.appendingPathComponent("slot\(index + 1).md")
+    // Each editing session owns only its own files. A launch can receive keystrokes before it
+    // has read (or even been able to read) the folder and offered the previous session's drafts.
+    private var sessionID = UUID()
+
+    mutating func beginNewSession() {
+        sessionID = UUID()
     }
 
-    private var directories: [URL] {
-        [directoryURL] + legacyDirectories
+    struct Draft: Sendable {
+        let url: URL
+        let text: String
     }
 
-    func mirror(text: String, index: Int) {
+    private func fileURL(for index: Int) -> URL {
+        directoryURL.appendingPathComponent("slot\(index + 1)-\(sessionID.uuidString).md")
+    }
+
+    /// Retire the older copies only after the replacement has been written successfully. This
+    /// keeps the chosen version recoverable even if the app exits before the cloud write lands.
+    func mirror(text: String, index: Int, replacing previous: [URL] = []) {
         let url = fileURL(for: index)
         Self.ioQueue.async {
             do {
-                try text.write(to: url, atomically: true, encoding: .utf8)
-            } catch {
-                // The directory may have been removed under us (a cleanup tool, a reset). Recreate it
-                // once; the mirror is the only copy of text the folder has not taken yet.
                 do {
-                    try FileManager.default.createDirectory(
-                        at: url.deletingLastPathComponent(),
-                        withIntermediateDirectories: true
-                    )
                     try text.write(to: url, atomically: true, encoding: .utf8)
                 } catch {
-                    RecoveryStore.log.error("Cannot mirror \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    try FileManager.default.createDirectory(
+                        at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+                    )
+                    try text.write(to: url, atomically: true, encoding: .utf8)
                 }
+                for old in previous where old != url {
+                    try? FileManager.default.removeItem(at: old)
+                }
+            } catch {
+                RecoveryStore.log.error("Cannot mirror \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
         }
     }
 
     func discard(index: Int) {
-        let urls = directories.map { $0.appendingPathComponent("slot\(index + 1).md") }
+        discard(files: [fileURL(for: index)])
+    }
+
+    func discard(files: [URL]) {
+        guard !files.isEmpty else { return }
         Self.ioQueue.async {
-            for url in urls {
+            for url in files {
                 try? FileManager.default.removeItem(at: url)
             }
         }
     }
 
-    func contents(ofSlotAt index: Int) -> String? {
-        let urls = directories.map { $0.appendingPathComponent("slot\(index + 1).md") }
-        return Self.ioQueue.sync {
-            for url in urls where FileManager.default.fileExists(atPath: url.path) {
-                return try? String(contentsOf: url, encoding: .utf8)
+    /// Read both 0.6's slotN.md and the session-specific files. Ignore unrelated files, even if
+    /// their names share a prefix, since a recovery decision can delete everything returned here.
+    func drafts() -> [Int: [Draft]] {
+        Self.ioQueue.sync {
+            var result: [Int: [Draft]] = [:]
+            for directory in [directoryURL] + legacyDirectories {
+                guard let files = try? FileManager.default.contentsOfDirectory(
+                    at: directory, includingPropertiesForKeys: [.isRegularFileKey]
+                ) else { continue }
+                for url in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                    guard url.pathExtension == "md" else { continue }
+                    let name = url.deletingPathExtension().lastPathComponent
+                    let parts = name.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+                    guard let slot = parts.first, slot.hasPrefix("slot"),
+                          let number = Int(slot.dropFirst(4)), number > 0, slot == "slot\(number)",
+                          parts.count == 1 || UUID(uuidString: String(parts[1])) != nil,
+                          (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+                          let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+                    result[number - 1, default: []].append(Draft(url: url, text: text))
+                }
             }
-            return nil
+            return result
         }
     }
 

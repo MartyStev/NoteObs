@@ -109,18 +109,16 @@ public struct NotesFileStore: Sendable {
     /// A file that is there but cannot be read is not an empty note: treating it as one would show a
     /// blank slot and let the next keystroke replace the real content on disk.
     private func readSlot(at url: URL) -> SlotRead {
-        let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: url.path) else { return .missing }
         if let text = try? String(contentsOf: url, encoding: .utf8) {
             return .text(text)
         }
-        // Gone between the check and the read is still just absent. So is a directory squatting on the
-        // name: it holds no note, and the atomic write cannot replace it, so there is nothing to lose.
-        var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
-            return .missing
+        // fileExists also returns false for access errors. Only a confirmed absence allows a new
+        // file. A directory cannot be replaced by an atomic write and keeps the normal retry path.
+        var metadata = stat()
+        if lstat(url.path, &metadata) != 0 {
+            return errno == ENOENT ? .missing : .unreadable
         }
-        return .unreadable
+        return (metadata.st_mode & S_IFMT) == S_IFDIR ? .missing : .unreadable
     }
 
     /// Creates any slot file that is still missing. Best effort: a synced folder may be busy,
@@ -172,7 +170,7 @@ public struct NotesFileStore: Sendable {
         }
         // Checked at the last moment before writing: a note that went unreadable since the folder was
         // last read is still somebody's content, and an atomic write would replace it outright.
-        if holdsUndecodableText(url) {
+        if case .unreadable = readSlot(at: url) {
             throw NotesFileStoreError.slotUnreadable
         }
         do {
@@ -180,14 +178,6 @@ public struct NotesFileStore: Sendable {
         } catch {
             throw classificationOfWriteFailure()
         }
-    }
-
-    /// Whether the file is there, reads, and is not UTF-8 text. A file that cannot be read at all right
-    /// now is a provider hiccup, not evidence of foreign content: the write goes ahead and, if it
-    /// fails too, is retried like any other.
-    private func holdsUndecodableText(_ url: URL) -> Bool {
-        guard let data = try? Data(contentsOf: url) else { return false }
-        return String(data: data, encoding: .utf8) == nil
     }
 
     /// A failed write only means the folder is gone when the folder really is gone; otherwise

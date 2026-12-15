@@ -8,10 +8,9 @@ struct NoteSlot: Identifiable, Equatable {
 
 /// Text a previous session never managed to write into the notes folder, waiting on the user's
 /// decision: put it back, or leave the folder's copy alone.
-struct RecoveryOffer: Identifiable, Equatable {
+struct RecoveryOffer: Equatable {
     let index: Int
     let text: String
-    var id: Int { index }
 }
 
 enum NotesFileStoreError: Error, Equatable {

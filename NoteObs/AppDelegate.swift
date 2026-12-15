@@ -94,33 +94,67 @@ final class AppContainer {
 
     /// Offers the text the previous session could not write into the folder.
     ///
-    /// The whole pending list is decided at once: the offers land together while the folder is
-    /// being read, and answering them one by one would re-raise an alert the user has settled.
+    /// Resolve competing drafts one slot at a time. Removing the resolved slot publishes the
+    /// remaining offers, which brings up the next choice. Single versions still share one alert.
     private func presentRecoveryAlert() {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.isShowingRecoveryAlert else { return }
-            let offers = self.viewModel.recoveryOffers
-            guard !offers.isEmpty else { return }
+            let pending = self.viewModel.recoveryOffers
+            guard !pending.isEmpty else { return }
             self.isShowingRecoveryAlert = true
+            defer { self.isShowingRecoveryAlert = false }
 
             let alert = NSAlert()
-            alert.messageText = "Есть текст, который не записался в папку"
-            alert.informativeText = Self.describe(offers)
-                + "\n\nПрошлая сессия завершилась, пока запись в папку с заметками не удалась."
+            let grouped = Dictionary(grouping: pending, by: \.index)
+            let picker = NSPopUpButton()
+            let offers: [RecoveryOffer]
+            if let (index, versions) = grouped.filter({ $0.value.count > 1 }).min(by: { $0.key < $1.key }) {
+                offers = versions
+                alert.messageText = "Заметка \(index + 1) — несколько черновиков"
+                alert.informativeText = "Выберите версию для записи в папку. Остальные черновики этой заметки будут удалены. Если оставите файл из папки, удалятся все её черновики."
+                alert.accessoryView = Self.draftPicker(versions, picker: picker)
+            } else {
+                offers = pending
+                alert.messageText = "Есть текст, который не записался в папку"
+                alert.informativeText = Self.describe(offers)
+            }
             alert.alertStyle = .warning
             alert.addButton(withTitle: "Восстановить")
             alert.addButton(withTitle: "Оставить то, что в папке")
 
             let response = alert.runModal()
-            self.isShowingRecoveryAlert = false
-            let stillOffered = offers.filter { self.viewModel.recoveryOffers.contains($0) }
+            guard offers.allSatisfy(self.viewModel.recoveryOffers.contains) else { return }
             switch response {
             case .alertFirstButtonReturn:
-                for offer in stillOffered { self.viewModel.acceptRecovery(offer) }
-            default:
-                for offer in stillOffered { self.viewModel.declineRecovery(offer) }
+                if picker.numberOfItems > 0 {
+                    guard offers.indices.contains(picker.indexOfSelectedItem) else { return }
+                    self.viewModel.acceptRecovery(offers[picker.indexOfSelectedItem])
+                } else {
+                    for offer in offers { self.viewModel.acceptRecovery(offer) }
+                }
+            case .alertSecondButtonReturn:
+                for offer in offers { self.viewModel.declineRecovery(offer) }
+            default: break
             }
         }
+    }
+
+    private static func draftPicker(_ versions: [RecoveryOffer], picker: NSPopUpButton) -> NSView {
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 210))
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(x: 0, y: 36, width: 360, height: 174)
+        if let text = scroll.documentView as? NSTextView {
+            text.isEditable = false
+            text.string = versions.enumerated().map { offset, version in
+                "Вариант \(offset + 1)\n\(version.text.isEmpty ? "(пусто)" : version.text)"
+            }.joined(separator: "\n\n")
+        }
+        picker.frame = NSRect(x: 0, y: 0, width: 360, height: 28)
+        picker.addItems(withTitles: versions.indices.map { "Вариант \($0 + 1)" })
+        picker.selectItem(at: 0)
+        view.addSubview(scroll)
+        view.addSubview(picker)
+        return view
     }
 
     private static func describe(_ offers: [RecoveryOffer]) -> String {

@@ -2,6 +2,18 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match `CFBundleShortVersionString`.
 
+## [0.6.1] — 2026-12-15
+
+### Fixed
+- Saving and quitting now preserve a note when the app loses permission to read it.
+- Typing while the app creates missing slot files stays in local recovery until the editor has loaded the folder. Declining recovery can no longer leave a queued write behind.
+- Switching away from a folder that never finished loading keeps its draft out of the next folder.
+- Early typing gets its own recovery file. When several drafts of a note survive, the recovery dialog lets you read them and choose one. Existing 0.6 drafts remain readable.
+- The verification runner no longer cleans up directories in the user's recovery folder.
+
+### Added
+- Six regression checks covering denied reads, interrupted loading, folder changes and recovery decisions.
+
 ## [0.6] — 2026-10-16
 
 ### Added

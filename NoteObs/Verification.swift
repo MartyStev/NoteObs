@@ -56,9 +56,13 @@ final class InMemorySettingsStore: SettingsStore {
     }
 }
 
+private extension RecoveryStore {
+    func contents(ofSlotAt index: Int) -> String? {
+        drafts()[index]?.first?.text
+    }
+}
+
 enum VerificationWorkspace {
-    /// Every folder a check creates carries this name, which is also how stale leftovers from an
-    /// older run are recognised below.
     static let folderPrefix = "NoteObsVerify-"
 
     static func makeFolder() throws -> URL {
@@ -66,17 +70,6 @@ enum VerificationWorkspace {
             .appendingPathComponent("\(folderPrefix)\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
-    }
-
-    /// Checks from before the mirror base became injectable scoped their mirrors under the user's
-    /// real recovery tree, and those directories are still there. Only entries named after a check's
-    /// own temporary folder go, so a mirror a real session still owes is never touched.
-    static func pruneOldVerifyScopes() {
-        let base = RecoveryStore.defaultDirectoryURL()
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: base.path) else { return }
-        for name in names where name.hasPrefix(folderPrefix) {
-            try? FileManager.default.removeItem(at: base.appendingPathComponent(name))
-        }
     }
 
     static func slotURL(_ folder: URL, _ slot: Int) -> URL {
@@ -167,6 +160,12 @@ public enum NotesVerificationSuite {
             VerificationCase(name: "a detached folder that returns keeps its own content") { try await testDetachedFolderReturnsWithItsOwnContent() },
             VerificationCase(name: "a note going unreadable under an open folder stops all writes") { try await testNoteGoingUnreadableWhileOpenStopsWrites() },
             VerificationCase(name: "typing in one note never cancels another note's retry") { try await testTypingElsewhereKeepsAnotherSlotsRetry() },
+            VerificationCase(name: "a file without read permission survives saves and quit") { try await testDeniedReadBlocksSave() },
+            VerificationCase(name: "declining typing during slot creation leaves the original intact") { try await testDeclineDuringSlotCreation() },
+            VerificationCase(name: "a draft in a never-loaded folder stays there on switch") { try await testSwitchFromUnloadedFolder() },
+            VerificationCase(name: "a previous draft and early typing both survive a restart") { try await testTwoDraftsSurviveRestart() },
+            VerificationCase(name: "declining competing drafts leaves other notes and files intact") { try await testDeclineCompetingDrafts() },
+            VerificationCase(name: "quitting during slot creation only saves the local draft") { try await testQuitDuringSlotCreation() },
             VerificationCase(name: "a write refuses to replace a note that will not read") { try await testWriteRefusesAnUnreadableSlot() },
             VerificationCase(name: "a snapshot read before our write landed does not undo it") { try await testSlowSnapshotDoesNotUndoALandedWrite() },
             VerificationCase(name: "quitting never waits on a write the folder does not answer") { try await testQuittingDoesNotWaitOnAStalledWrite() },
@@ -1365,6 +1364,195 @@ public enum NotesVerificationSuite {
         try vexpect(!viewModel.isSaveFailing, "no write is failing any more")
     }
 
+    static func testDeniedReadBlocksSave() async throws {
+        let folder = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = try NotesFileStore(url: folder)
+        let slot = store.fileURL(for: 0)
+        try "original".write(to: slot, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: slot.path)
+        try vexpectEqual(store.loadSnapshot(count: 1), [.unreadable], "read permission was denied")
+        do {
+            try await store.save(text: "would replace it", index: 0)
+            throw VerificationFailure("save replaced a file without read permission")
+        } catch NotesFileStoreError.slotUnreadable {}
+        try vexpectEqual(store.saveBeforeExit([0: "at quit"], timeout: 2), [], "quit refused the write too")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: slot.path)
+        try vexpectEqual(try VerificationWorkspace.read(slot), "original", "original bytes survived")
+    }
+
+    /// Pause a worker at a known step. The main actor stays available for editor events.
+    private final class OpeningGate: Sendable {
+        private let entered = ReadResult<Bool>()
+        private let release = DispatchSemaphore(value: 0)
+
+        func pause() {
+            entered.set(true)
+            _ = release.wait(timeout: .now() + 5)
+        }
+
+        func resume() { release.signal() }
+
+        func waitUntilPaused() async throws {
+            let deadline = Date().addingTimeInterval(3)
+            while entered.value == nil, Date() < deadline {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            try vexpect(entered.value == true, "opening did not reach the expected step")
+        }
+    }
+
+    static func testDeclineDuringSlotCreation() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotesFileStore(url: root)
+        try store.saveSynchronously(text: "original", index: 0)
+        let model = NotesViewModel(recoveryBase: root.appendingPathComponent("recovery"))
+        let gate = OpeningGate()
+        model.slotFileCreator = { store, count in
+            gate.pause()
+            store.ensureSlotFiles(count: count)
+        }
+        let opening = Task { await model.attachFileStore(store) }
+        try await gate.waitUntilPaused()
+        model.updateText("draft")
+        gate.resume()
+        await opening.value
+        guard let offer = model.recoveryOffers.first else { throw VerificationFailure("missing draft") }
+        model.declineRecovery(offer)
+        await model.flushPendingSaves()
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "original", "no queued write after decline")
+        try vexpectEqual(model.slots[0].text, "original", "the editor agrees with the folder")
+    }
+
+    static func testSwitchFromUnloadedFolder() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = root.appendingPathComponent("recovery")
+        let folderA = root.appendingPathComponent("A")
+        let folderB = root.appendingPathComponent("B")
+        for url in [folderA, folderB] {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        }
+        let model = NotesViewModel(recoveryBase: base, readTimeout: 300_000_000)
+        let first = OpeningGate()
+        let second = OpeningGate()
+        model.snapshotReader = { store, count in
+            if store.folderURL == folderA { first.pause() } else { second.pause() }
+            return store.loadSnapshot(count: count)
+        }
+        await model.attachFileStore(try NotesFileStore(url: folderA))
+        first.resume()
+        try vexpect(model.isFolderStalled, "A never finished loading")
+        model.updateText("private to A")
+        let storeB = try NotesFileStore(url: folderB)
+        let opening = Task { await model.attachFileStore(storeB) }
+        try await second.waitUntilPaused()
+        model.updateText(model.slots[0].text + "B")
+        second.resume()
+        await opening.value
+        await model.flushPendingSaves()
+        try vexpectEqual(try VerificationWorkspace.read(storeB.fileURL(for: 0)), "B", "B got only its own typing")
+        let a = RecoveryStore(baseDirectory: base, scopingTo: folderA.path)
+        try vexpectEqual(a.contents(ofSlotAt: 0), "private to A", "A kept its own draft")
+    }
+
+    static func testTwoDraftsSurviveRestart() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = root.appendingPathComponent("recovery")
+        let store = try NotesFileStore(url: root)
+        try store.saveSynchronously(text: "original", index: 0)
+        let old = RecoveryStore(baseDirectory: base, scopingTo: root.path)
+        // The on-disk format used by 0.6.
+        try "older draft".write(to: old.directoryURL.appendingPathComponent("slot1.md"), atomically: true, encoding: .utf8)
+        let model = NotesViewModel(recoveryBase: base)
+        let gate = OpeningGate()
+        model.snapshotReader = { store, count in
+            gate.pause()
+            return store.loadSnapshot(count: count)
+        }
+        let opening = Task { await model.attachFileStore(store) }
+        try await gate.waitUntilPaused()
+        model.updateText("new")
+        model.updateText("new draft")
+        model.settleRecoveryForTermination()
+        model.suspendFileStore()
+        gate.resume()
+        await opening.value
+
+        let next = NotesViewModel(recoveryBase: base)
+        await next.attachFileStore(store)
+        try vexpectEqual(next.recoveryOffers.map { $0.text }.sorted(), ["new draft", "older draft"], "both drafts survived")
+        try vexpectEqual(next.slots[0].text, "original", "neither draft applied automatically")
+        guard let older = next.recoveryOffers.first(where: { $0.text == "older draft" }) else {
+            throw VerificationFailure("the older draft could not be selected")
+        }
+        next.acceptRecovery(older)
+        await next.flushPendingSaves()
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "older draft", "the chosen version won")
+        try vexpectEqual(old.contents(ofSlotAt: 0), nil, "resolved drafts cleared after confirmation")
+    }
+
+    static func testDeclineCompetingDrafts() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = root.appendingPathComponent("recovery")
+        let store = try NotesFileStore(url: root)
+        let prior = RecoveryStore(baseDirectory: base, scopingTo: root.path)
+        prior.mirror(text: "previous", index: 0)
+        prior.mirror(text: "another note", index: 1)
+        prior.settle()
+        let unrelated = prior.directoryURL.appendingPathComponent("slot1-other.md")
+        try "keep".write(to: unrelated, atomically: true, encoding: .utf8)
+
+        let model = NotesViewModel(recoveryBase: base)
+        let gate = OpeningGate()
+        model.snapshotReader = { store, count in
+            gate.pause()
+            return store.loadSnapshot(count: count)
+        }
+        let opening = Task { await model.attachFileStore(store) }
+        try await gate.waitUntilPaused()
+        model.updateText("current")
+        gate.resume()
+        await opening.value
+        let versions = model.recoveryOffers.filter { $0.index == 0 }
+        try vexpectEqual(versions.map(\.text).sorted(), ["current", "previous"], "both versions require a choice")
+        model.declineRecovery(versions[0])
+        model.acceptRecovery(versions[1]) // a stale action cannot undo the decision
+        await model.flushPendingSaves()
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "", "the empty note was kept")
+        try vexpectEqual(prior.contents(ofSlotAt: 0), nil, "both rejected versions were retired")
+        try vexpectEqual(prior.contents(ofSlotAt: 1), "another note", "the other draft remains")
+        try vexpectEqual(try VerificationWorkspace.read(unrelated), "keep", "unrelated file left alone")
+        try vexpectEqual(model.recoveryOffers, [RecoveryOffer(index: 1, text: "another note")], "other offer remains")
+    }
+
+    static func testQuitDuringSlotCreation() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = root.appendingPathComponent("recovery")
+        let store = try NotesFileStore(url: root)
+        try store.saveSynchronously(text: "original", index: 0)
+        let model = NotesViewModel(recoveryBase: base)
+        let gate = OpeningGate()
+        model.slotFileCreator = { _, _ in gate.pause() }
+        let opening = Task { await model.attachFileStore(store) }
+        try await gate.waitUntilPaused()
+        model.updateText("early draft")
+        model.settleRecoveryForTermination()
+        model.flushPendingSaveSynchronously()
+        model.settleRecoveryForTermination()
+        model.suspendFileStore()
+        gate.resume()
+        await opening.value
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "original", "quit did not overwrite the note")
+        let next = NotesViewModel(recoveryBase: base)
+        await next.attachFileStore(store)
+        try vexpectEqual(next.recoveryOffers, [RecoveryOffer(index: 0, text: "early draft")], "the draft is recoverable")
+    }
+
     static func testWriteRefusesAnUnreadableSlot() async throws {
         let folder = try VerificationWorkspace.makeFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -1714,8 +1902,6 @@ enum NotesVerification {
                 }
             }
         }
-
-        VerificationWorkspace.pruneOldVerifyScopes()
 
         if tally.failures.isEmpty {
             print("all \(tally.passed) checks passed")

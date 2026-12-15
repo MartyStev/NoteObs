@@ -22,6 +22,7 @@ final class NotesViewModel: ObservableObject {
 
     /// Unwritten text a previous session left behind, waiting for the user to accept or drop it.
     @Published private(set) var recoveryOffers: [RecoveryOffer] = []
+    private var offeredFiles: [Int: [URL]] = [:]
 
     var fileErrorHandler: (() -> Void)?
     /// Called when the folder stopped answering reads altogether, which is how a permission stall
@@ -77,6 +78,9 @@ final class NotesViewModel: ObservableObject {
     /// How the folder is read. The regression checks swap it to stage a folder that answers late.
     var snapshotReader: @Sendable (NotesFileStore, Int) -> [SlotRead] = { store, count in
         store.loadSnapshot(count: count)
+    }
+    var slotFileCreator: @Sendable (NotesFileStore, Int) -> Void = { store, count in
+        store.ensureSlotFiles(count: count)
     }
     /// The folder the text in the slots belongs to: set only once that folder has actually been read.
     /// `attachedPath` says where we were pointed; this says whose notes we are holding.
@@ -153,12 +157,12 @@ final class NotesViewModel: ObservableObject {
         scheduleSave(text: text, index: index, delay: max(saveDebounce, backoff), attempt: attempt)
     }
 
-    private func scheduleSave(text: String, index: Int, delay: UInt64, attempt: Int = 0) {
+    private func scheduleSave(text: String, index: Int, delay: UInt64, attempt: Int = 0, replacing drafts: [URL] = []) {
         // Mirror before anything else: if no folder currently holds this text — suspended after an
         // error, or wedged behind a permission that never arrived — the typed note still has to
         // survive the process quitting.
         if fileStore != nil || attachedPath != nil {
-            recovery.mirror(text: text, index: index)
+            recovery.mirror(text: text, index: index, replacing: drafts)
         }
         slotChanges[index] += 1
         guard let fileStore else { return }
@@ -269,12 +273,13 @@ final class NotesViewModel: ObservableObject {
         // owed to this folder would write them into it. A detach forgets the claim, so the folder's
         // own content wins when it comes back.
         let resuming = contentFolderKey == folderKey && attachedPath == folderKey
-        if let contentFolderKey, contentFolderKey != folderKey {
-            // The slots hold another folder's notes. Showing them against this folder, or letting
-            // typing mirror them into its recovery scope, would carry them across on the next read.
+        if attachedPath != folderKey {
+            // Even a folder that never answered can own typed text. Clear it before switching
+            // mirror scopes. A retry of that same folder keeps its active draft.
             for index in slots.indices { slots[index].text = "" }
             syncedTexts = Array(repeating: "", count: slots.count)
-            self.contentFolderKey = nil
+            contentFolderKey = nil
+            recovery = recovery.scoped(to: store.folderURL.path)
         }
         let token = UUID()
         fileStoreToken = token
@@ -288,9 +293,7 @@ final class NotesViewModel: ObservableObject {
         cancelPendingSaves()
         failingSlots = []
         isFolderStalled = false
-        // Scoped by the path the folder was opened under, so the other spelling of the same folder
-        // stays readable as a legacy mirror location.
-        recovery = recovery.scoped(to: store.folderURL.path)
+        offeredFiles = [:]
         var offers: [RecoveryOffer] = []
         recoveryOffers = offers
 
@@ -313,52 +316,59 @@ final class NotesViewModel: ObservableObject {
             folderUnreadableHandler?(unreadable)
             return
         }
-        fileStore = store
-        contentFolderKey = folderKey
         let slotCount = slots.count
         // Best effort, and bounded like a read: a provider that parks this must not keep the folder
         // from opening. A file still missing afterwards is created by its first write.
+        let createFiles = slotFileCreator
         _ = await Self.readWithinDeadline(deadlineNanoseconds: readTimeout) {
-            store.ensureSlotFiles(count: slotCount)
+            createFiles(store, slotCount)
             return true
         }
         guard fileStoreToken == token else { return }
 
+        // All suspension points are behind us. Until now typing could only write a mirror.
+        // Freeze the files we are about to offer so subsequent edits have their own destination.
+        let draftsBySlot = recovery.drafts()
+        recovery.beginNewSession()
+        fileStore = store
+        contentFolderKey = folderKey
         // What this session last confirmed on disk, per slot, before the loop rewrites it.
         let confirmedTexts = syncedTexts
         for index in slots.indices {
             let localText = slots[index].text
             let diskText = diskTexts[index].text
-            let mirrored = recovery.contents(ofSlotAt: index)
-
-            // The folder already holds the mirrored text; the session simply died before cleanup.
-            if let mirrored, mirrored == diskText {
-                recovery.discard(index: index)
-            }
+            let drafts = draftsBySlot[index] ?? []
+            recovery.discard(files: drafts.filter { $0.text == diskText }.map(\.url))
+            let unresolved = drafts.filter { $0.text != diskText }
 
             // Local text the folder still owes is newer than the snapshot just read: the same folder
             // went away owing a write, or the text was typed before this folder was ever read and the
             // slot on disk is empty. Typing into a slot whose real content had not loaded yet is not
             // an edit of that content, so a non-empty note on disk is offered back, never replaced.
             let diskHasNote = !(diskText ?? "").isEmpty
-            let typedBeforeRead = mirrored == localText && !diskHasNote
+            let typedBeforeRead = !diskHasNote && unresolved.contains { $0.text == localText }
             // Resuming only pushes what the folder was never given. A note that was written and not
             // touched since is clean: if the disk differs now, someone else changed it, and that wins.
             let owedOnResume = resuming && localText != confirmedTexts[index]
             // A note the user emptied is owed too: requiring text here would bring the old content back.
-            if localText != diskText, owedOnResume || (typedBeforeRead && !localText.isEmpty) {
+            if localText != diskText, unresolved.allSatisfy({ $0.text == localText }),
+               owedOnResume || (typedBeforeRead && !localText.isEmpty) {
                 // Written through the folder's write queue like any other save: a write parked by
                 // the provider must not freeze the app, and must not be overtaken by an older one.
                 syncedTexts[index] = diskText ?? ""
-                scheduleSave(text: localText, index: index, delay: 0)
+                scheduleSave(text: localText, index: index, delay: 0, replacing: unresolved.map(\.url))
                 continue
             }
 
             slots[index].text = diskText ?? ""
             syncedTexts[index] = diskText ?? ""
 
-            if let mirrored, mirrored != diskText {
-                offers.append(RecoveryOffer(index: index, text: mirrored))
+            if !unresolved.isEmpty {
+                offeredFiles[index] = unresolved.map(\.url)
+                var seen = Set<String>()
+                for draft in unresolved where seen.insert(draft.text).inserted {
+                    offers.append(RecoveryOffer(index: index, text: draft.text))
+                }
             }
         }
         recoveryOffers = offers
@@ -379,23 +389,17 @@ final class NotesViewModel: ObservableObject {
 
     /// Puts unwritten text back into the note and into the folder.
     func acceptRecovery(_ offer: RecoveryOffer) {
-        guard slots.indices.contains(offer.index) else { return }
+        guard recoveryOffers.contains(offer), let files = offeredFiles.removeValue(forKey: offer.index) else { return }
         recoveryOffers.removeAll { $0.index == offer.index }
         slots[offer.index].text = offer.text
-
-        guard fileStore != nil else {
-            // No folder to write into yet: keep the mirror alive so the text is still owed.
-            recovery.mirror(text: offer.text, index: offer.index)
-            return
-        }
-        // The mirror is discarded only once the folder confirms the write.
-        scheduleSave(text: offer.text, index: offer.index, delay: 0)
+        scheduleSave(text: offer.text, index: offer.index, delay: 0, replacing: files)
     }
 
     /// Drops unwritten text in favour of what the folder holds.
     func declineRecovery(_ offer: RecoveryOffer) {
+        guard recoveryOffers.contains(offer), let files = offeredFiles.removeValue(forKey: offer.index) else { return }
         recoveryOffers.removeAll { $0.index == offer.index }
-        recovery.discard(index: offer.index)
+        recovery.discard(files: files)
     }
 
     /// Stops using the folder after a fatal error, keeping typed text for the next attempt.
@@ -409,15 +413,14 @@ final class NotesViewModel: ObservableObject {
     }
 
     /// Forgets the folder for good: on an explicit folder change the in-memory state is stale.
-    ///
-    /// `contentFolderKey` deliberately survives: the slots still show that folder's notes, and the
-    /// next attach has to know it, or a different folder would be handed them as its own.
     func detachFileStore() {
         suspendFileStore()
         attachedPath = nil
+        contentFolderKey = nil
         isFolderStalled = false
         syncedTexts = Array(repeating: "", count: slots.count)
         failingSlots = []
+        offeredFiles = [:]
         recoveryOffers = []
     }
 
