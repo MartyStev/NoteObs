@@ -69,8 +69,8 @@ struct ArchiveReviewView: View {
             ))
             .toggleStyle(.checkbox)
             .labelsHidden()
-            .disabled(!selected && replacement == nil)
             .controlIdentifier("archive.select.\(index + 1)")
+            .disabled(!selected && replacement == nil)
             Button {
                 focused = index
             } label: {
@@ -159,8 +159,8 @@ struct ArchiveReviewView: View {
                 if model.restore(choices, session: session) { close() }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!ready)
             .controlIdentifier("archive.restore")
+            .disabled(!ready)
         }
     }
 }

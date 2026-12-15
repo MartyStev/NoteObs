@@ -2,17 +2,19 @@ import AppKit
 import SwiftUI
 
 /// SwiftUI can omit its accessibility tree when no assistive client is connected.
-/// A non-interactive background supplies only the button bounds to the test process.
+/// A non-interactive background supplies the control bounds and enabled state to the test.
 struct ControlMarker: NSViewRepresentable {
     let id: String
 
     final class Marker: NSView {
+        var isEnabled = false
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
     func makeNSView(context: Context) -> Marker { Marker() }
     func updateNSView(_ view: Marker, context: Context) {
         view.identifier = NSUserInterfaceItemIdentifier(id)
+        view.isEnabled = context.environment.isEnabled
     }
 }
 
@@ -69,6 +71,7 @@ struct EditorUITests {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
         if !foreground { window.alphaValue = 0 }
         window.contentViewController = NSHostingController(rootView: view)
         window.setContentSize(NSSize(width: width, height: height))
@@ -83,21 +86,33 @@ struct EditorUITests {
     }
 
     private static func press(_ id: String, in window: NSWindow) async throws {
-        func marker(in view: NSView) -> NSView? {
-            if view.identifier?.rawValue == id { return view }
+        func marker(in view: NSView) -> ControlMarker.Marker? {
+            if let marker = view as? ControlMarker.Marker, marker.identifier?.rawValue == id { return marker }
             for child in view.subviews {
                 if let result = marker(in: child) { return result }
             }
             return nil
         }
-        try await wait("button \(id)") {
-            guard let root = window.contentView, let view = marker(in: root), view.window === window,
-                  !view.isHiddenOrHasHiddenAncestor, !view.bounds.isEmpty else { return false }
-            return root.bounds.contains(view.convert(view.bounds, to: root))
+        var target: (NSPoint, NSView)?
+        try await wait("enabled control \(id)") {
+            guard let root = window.contentView, let frame = root.superview,
+                  let view = marker(in: root), view.window === window, view.isEnabled,
+                  !view.isHiddenOrHasHiddenAncestor, !view.bounds.isEmpty,
+                  root.bounds.contains(view.convert(view.bounds, to: root)) else { return false }
+            let point = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+            guard let hit = root.hitTest(frame.convert(point, from: nil)),
+                  (hit as? NSControl)?.isEnabled != false else { return false }
+            target = (point, hit)
+            return true
         }
-        guard let view = marker(in: window.contentView!) else { throw VerificationFailure("missing button") }
-        let point = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
-        print("  click \(id) at \(point), active=\(NSApp.isActive), key=\(window.isKeyWindow)")
+        guard let (point, hit) = target else { throw VerificationFailure("missing control \(id)") }
+        print("  click \(id) at \(point), target=\(type(of: hit)), active=\(NSApp.isActive), key=\(window.isKeyWindow)")
+        // Use the actual AppKit button when present. SwiftUI also draws some controls
+        // directly in its hosting view, which needs the mouse events instead.
+        if let button = hit as? NSButton {
+            button.performClick(nil)
+            return
+        }
         // AppKit buttons wait for mouseUp inside mouseDown. Queue both before dispatch.
         for type in [NSEvent.EventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
             guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
@@ -176,10 +191,15 @@ struct EditorUITests {
         print("  ok    typing, note buttons, keyboard switching and cursor restoration")
 
         try key(3, "f", in: panel)
-        try await wait("search field focus") { (panel.firstResponder as? NSTextView)?.isFieldEditor == true }
+        try await wait("search field focus") {
+            guard let field = panel.firstResponder as? NSTextView else { return false }
+            return field.isFieldEditor && field.window === panel && field.isEditable && field.delegate != nil
+        }
         guard let field = panel.firstResponder as? NSTextView else { throw VerificationFailure("missing field") }
         field.insertText("строка", replacementRange: field.selectedRange())
-        try await wait("two matches") { model.search?.matches.count == 2 && editor.selectedRange().length == 6 }
+        try await wait("search query") { model.search?.query == "строка" }
+        try await wait("two matches") { model.search?.matches.count == 2 }
+        try await wait("first match selected") { editor.selectedRange() == (edited as NSString).range(of: "строка") }
         try key(36, "\r", in: panel, modifiers: [])
         let match = (last as NSString).range(of: "строка")
         try await wait("next match") { editor.string == last && editor.selectedRange() == match }
@@ -225,7 +245,7 @@ struct EditorUITests {
                     panes.allSatisfy { !$0.isEditable && $0.isSelectable && $0.visibleRect.width > 100 }
             }
             try await press(button, in: window)
-            try await wait("comparison dismissed") { dismissed }
+            try await wait("comparison dismissed after \(button)") { dismissed }
         }
         try await compare([edited, initial], button: "history.restore")
         try await wait("restored editor") { editor.string == initial }
