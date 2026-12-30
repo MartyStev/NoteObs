@@ -85,7 +85,8 @@ final class FolderSession {
         // A monitor event may have started another read without delivering anything yet.
         // Apply useful results in increasing order and let only the latest read close a folder.
         guard request > lastApplied else { return .superseded }
-        if request < latestRequest, texts == nil || texts?.contains(.unreadable) == true {
+        if request < latestRequest, texts == nil || texts?.contains(.unreadable) == true ||
+            texts?.contains(.folderUnavailable) == true {
             return .superseded
         }
         lastApplied = request

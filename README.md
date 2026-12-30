@@ -86,11 +86,14 @@ The reader accepts NoteObs ZIPs containing the seven Markdown files and optional
 A cloud folder behaves differently from a local disk: access may wait for a macOS permission prompt, a file may not be downloaded yet, the provider may stall on a write, and a newer version may arrive from another Mac. NoteObs is built for exactly that:
 
 - **Unsaved text has a local backup.** Changes are queued in `~/Library/Application Support/NoteObs/recovery`, outside the cloud folder. Rapid edits to the same draft share a pending write that keeps the latest text. If the app quits before the folder took the text, NoteObs offers to restore it on the next launch.
+- **If local backup fails**, the latest draft stays in memory across folder switches. NoteObs warns before quitting while a draft is only in memory. A crash or forced termination can still lose it.
+- **If a file disappears or becomes empty** while a nonempty note is open, NoteObs keeps the text and offers a comparison. Choose **Оставить мою версию** to restore the file or **Принять удаление** to accept its removal. An accepted deletion leaves a history copy. Opening the folder again may create an empty slot file.
 - **Nothing is written over an existing note until the folder has loaded.** Text typed while a note is loading stays in a separate draft. If more than one draft survived, you can review the versions and choose one to restore or keep the folder copy. This decision discards the other drafts for that note.
 - **Conflicts pause one note.** On each save, including retries and quit, NoteObs checks the file against the last known text. A different edit pauses writes for that note while the draft continues to update locally. Choosing a version checks the file again. If you quit before deciding, the draft appears as a recovery offer on the next launch.
 - **History stays on this Mac.** NoteObs keeps up to 30 previous versions per note and folder as plain UTF-8 files in `~/Library/Application Support/NoteObs/recovery/<folder scope>/history/`. Copies can outlive a deleted note or a folder switch. A save waits for the previous text to be archived. A clean note also archives its previous text when NoteObs observes an external change. A warning appears if local archiving fails.
 - **An unreadable file never turns into an empty note.** If a file exists but can't be read (not UTF-8, not downloaded yet), writing to the folder stops, and NoteObs offers to open the folder in Finder and check again.
 - **A slow or stalled folder doesn't freeze the app.** A read waits up to 5 seconds; if macOS is still asking for access, NoteObs says so and reconnects the folder on its own once it answers. A write that is taking too long is flagged as "not saving".
+- **Folder changes are checked.** NoteObs checks for edits after installing the file watchers. A redirected folder link or a replaced directory stops the session. Reopen the intended folder to resume.
 - **Failed writes are retried** with a growing delay, and each note has its own queue, so working in one note never cancels another's write.
 
 ### Limitations
@@ -120,7 +123,7 @@ The regression suite in `NoteObs/Verification.swift` runs in temporary folders v
 
 The UI suite compiles a separate executable that hosts the real editor and comparison views. It sends events to its own windows and uses in-memory preferences and temporary files. Local runs keep the windows transparent. On the dedicated GitHub Actions desktop, `NOTEOBS_UI_FOREGROUND=1 make verify-ui` shows the windows and waits for AppKit to activate them before sending input. It checks typing, note switching, cursor positions, search, history restoration, conflict resolution, checklist editing and selective ZIP restoration. It does not register a global shortcut.
 
-[GitHub Actions](.github/workflows/macos.yml) runs both suites on pull requests and pushes to `main`. A matching version tag or a manual run also builds downloadable distribution artifacts. Previous builds can be kept separately with `make release-app DIST=dist/1.2`.
+[GitHub Actions](.github/workflows/macos.yml) runs both suites on pull requests and pushes to `main`. A matching version tag or a manual run also builds downloadable distribution artifacts. Previous builds can be kept separately with `make release-app DIST=dist/1.2.1`.
 
 ## Project layout
 

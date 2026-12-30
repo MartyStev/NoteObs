@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Runs slot writes one after another on a queue of their own. A write that a stalled provider
 /// parks inside the kernel holds this queue, never a thread of the cooperative pool, and writes
@@ -41,21 +42,32 @@ public final class FileWriteQueue: Sendable {
     /// from the main actor are queued in the order they were asked for.
     nonisolated(nonsending)
     public func perform(_ work: @escaping @Sendable () throws -> Void) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            queue.async {
-                do {
-                    try work()
-                    continuation.resume()
-                } catch {
-                    continuation.resume(throwing: error)
+        // Dispatch does not inherit Task cancellation. Claim the work once, immediately
+        // before starting I/O. A write already running must finish and advance its baseline.
+        let waiting = OSAllocatedUnfairLock<(@Sendable () throws -> Void)?>(initialState: work)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                queue.async {
+                    let operation = waiting.withLock { pending in
+                        defer { pending = nil }
+                        return pending
+                    }
+                    guard let operation else {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    continuation.resume(with: Result { try operation() })
                 }
             }
+        } onCancel: {
+            waiting.withLock { $0 = nil }
         }
     }
 }
 
 /// What one slot file held when the folder was read.
 public enum SlotRead: Sendable, Equatable {
+    case folderUnavailable
     case missing
     case text(String)
     /// The file exists but its content could not be read: not valid UTF-8, or a provider that has not
@@ -71,12 +83,19 @@ public enum SlotRead: Sendable, Equatable {
 struct NoteConflict: Error, Identifiable, Sendable {
     let id = UUID()
     let disk: String
+    var missing = false
+
+    func matches(_ read: SlotRead) -> Bool {
+        if missing { return read == .missing }
+        return read.text?.utf8.elementsEqual(disk.utf8) == true
+    }
 }
 
 /// Shared by successive generations of one pending edit. Only the folder's serial write
 /// queue reads or advances the baseline, including when an already queued task was cancelled.
 final class WriteBaseline: @unchecked Sendable {
     fileprivate var text: String
+    fileprivate var blockedByDirectory = false
     fileprivate let history: NoteHistory
 
     init(text: String, history: NoteHistory) {
@@ -87,6 +106,9 @@ final class WriteBaseline: @unchecked Sendable {
 
 public struct NotesFileStore: Sendable {
     public let folderURL: URL
+    public let directoryURL: URL
+    private let device: dev_t
+    private let inode: ino_t
     let identity: NotesFolderIdentity
     private let writeQueue: FileWriteQueue
     private let securityScope: SecurityScope
@@ -114,19 +136,33 @@ public struct NotesFileStore: Sendable {
         self.securityScope = scope
         let identity = NotesFolderIdentity(path: url.path)
         self.identity = identity
+        // Pin file URLs to the resolved target. Also check the selected spelling so
+        // re-pointing a shortcut stops the session instead of silently following it.
+        self.directoryURL = URL(fileURLWithPath: identity.canonical, isDirectory: true)
+        var metadata = stat()
+        guard stat(identity.canonical, &metadata) == 0 else { throw NotesFileStoreError.folderMissing }
+        device = metadata.st_dev
+        inode = metadata.st_ino
         self.writeQueue = writeQueue ?? FileWriteQueue.shared(key: identity.canonical)
+        guard isOriginalFolder else { throw NotesFileStoreError.folderMissing }
     }
 
     public init(path: String, writeQueue: FileWriteQueue? = nil) throws {
         try self.init(url: URL(fileURLWithPath: path, isDirectory: true), writeQueue: writeQueue)
     }
 
-    public var directoryURL: URL {
-        folderURL
+    private var isOriginalFolder: Bool {
+        func matches(_ path: String) -> Bool {
+            var info = stat()
+            return stat(path, &info) == 0 && info.st_dev == device && info.st_ino == inode
+        }
+        return matches(identity.canonical) && (identity.raw == identity.canonical || matches(identity.raw))
     }
 
     public func loadSnapshot(count: Int) -> [SlotRead] {
-        (0..<count).map { readSlot(at: fileURL(for: $0)) }
+        guard isOriginalFolder else { return Array(repeating: .folderUnavailable, count: count) }
+        let snapshot = (0..<count).map { readSlot(at: fileURL(for: $0)) }
+        return isOriginalFolder ? snapshot : Array(repeating: .folderUnavailable, count: count)
     }
 
     /// A file that is there but cannot be read is not an empty note: treating it as one would show a
@@ -152,6 +188,7 @@ public struct NotesFileStore: Sendable {
     /// exclusive create then simply fails, where a write would have blanked that note.
     public func ensureSlotFiles(count: Int) {
         for index in 0..<count {
+            guard isOriginalFolder else { return }
             let descriptor = open(fileURL(for: index).path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
             if descriptor >= 0 {
                 close(descriptor)
@@ -199,8 +236,17 @@ public struct NotesFileStore: Sendable {
         let url = fileURL(for: index)
         let data = Data(text.utf8)
         func checkedRead() throws -> String? {
+            guard isOriginalFolder else { throw NotesFileStoreError.folderMissing }
             let read = readSlot(at: url)
             guard read != .unreadable else { throw NotesFileStoreError.slotUnreadable }
+            if let baseline, read == .missing, !baseline.text.isEmpty {
+                var info = stat()
+                if lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR {
+                    baseline.blockedByDirectory = true
+                    throw NotesFileStoreError.writeFailed
+                }
+                if !baseline.blockedByDirectory { throw NoteConflict(disk: "", missing: true) }
+            }
             if let baseline, let disk = read.text,
                !disk.utf8.elementsEqual(text.utf8), !disk.utf8.elementsEqual(baseline.text.utf8) {
                 throw NoteConflict(disk: disk)
@@ -223,6 +269,7 @@ public struct NotesFileStore: Sendable {
                 return
             }
         }
+        guard isOriginalFolder else { throw NotesFileStoreError.folderMissing }
         do {
             try data.write(to: url, options: .atomic)
             baseline?.text = text
@@ -245,6 +292,6 @@ public struct NotesFileStore: Sendable {
     }
 
     public func fileURL(for index: Int) -> URL {
-        folderURL.appendingPathComponent("slot\(index + 1).md")
+        directoryURL.appendingPathComponent("slot\(index + 1).md")
     }
 }

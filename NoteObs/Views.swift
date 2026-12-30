@@ -106,6 +106,13 @@ struct ContentView: View {
                         .padding(.top, 6)
                         .padding(.horizontal, 10)
 
+                        if viewModel.hasMemoryDrafts {
+                            Label("Не удалось записать черновик. До сохранения он доступен только в памяти.",
+                                  systemImage: "exclamationmark.triangle.fill")
+                                .font(.callout)
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 12)
+                        }
                         VersionNotice(viewModel: viewModel)
                         NoteSearchBar(viewModel: viewModel, theme: theme)
 

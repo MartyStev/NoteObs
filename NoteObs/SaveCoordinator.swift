@@ -124,7 +124,9 @@ final class SaveCoordinator {
         let texts = pending.mapValues(\.text)
         cancelAll()
         guard !texts.isEmpty else { return }
-        for index in store.saveBeforeExit(texts, baselines: baselines, timeout: timeout) {
+        let written = store.saveBeforeExit(texts, baselines: baselines, timeout: timeout)
+        failing = Set(texts.keys).subtracting(written)
+        for index in written {
             if let text = texts[index] { onConfirmed?(index, text) }
         }
     }

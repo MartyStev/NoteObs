@@ -2,6 +2,18 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match `CFBundleShortVersionString`.
 
+## [1.2.1] — 2026-12-30
+
+### Fixed
+- Keep the latest draft in memory when the local recovery directory cannot be written. Show a warning and ask before quitting while a draft has no backup.
+- Stop reads and writes when a folder link changes target or a different directory replaces the opened folder.
+- Offer a comparison for external deletion or clearing of a note. Keep the previous text in history and offer unresolved drafts on restart.
+- Reconcile folder changes after the file watchers start, including edits made during initial loading.
+- Skip superseded writes waiting in the folder queue so intermediate drafts do not fill version history.
+
+### Tests
+- Added nine regression scenarios and a UI check that restores a deleted file through the comparison window.
+
 ## [1.2] — 2026-12-15
 
 ### Added

@@ -119,6 +119,15 @@ public enum NotesVerificationSuite {
     /// Building the list needs no main-actor state; only the scenario bodies do.
     nonisolated public static var cases: [VerificationCase] {
         [
+            VerificationCase(name: "early typing survives an unavailable recovery directory") { try await testFailedMirrorDuringOpen() },
+            VerificationCase(name: "a redirected folder link cannot receive queued writes") { try await testRedirectedFolder() },
+            VerificationCase(name: "external deletion preserves a recoverable note") { try await testExternalRemoval(missing: true) },
+            VerificationCase(name: "external clearing preserves a recoverable note") { try await testExternalRemoval(missing: false) },
+            VerificationCase(name: "deletion during a pending edit requires review") { try await testDeletionDuringSave() },
+            VerificationCase(name: "a returning file invalidates an old deletion choice") { try await testReturningFile() },
+            VerificationCase(name: "accepting deletion keeps a history copy without rewriting the file") { try await testAcceptDeletion() },
+            VerificationCase(name: "changes during slot creation reach the editor") { try await testChangeDuringOpen() },
+            VerificationCase(name: "superseded writes leave no intermediate versions") { try await testCoalescedQueuedWrites() },
             VerificationCase(name: "list markers, indentation and line endings continue on Return") { try testListContinuation() },
             VerificationCase(name: "empty markers exit while plain text and selections use standard editing") { try testListExitAndPlainText() },
             VerificationCase(name: "save indicators track each retry independently") { try await testSaveStatesBySlot() },
@@ -635,6 +644,177 @@ public enum NotesVerificationSuite {
         await model.attachFileStore(store)
         guard let session = model.versionSession else { throw VerificationFailure("missing session") }
         try await run(model, store, recovery, session)
+    }
+
+    static func testFailedMirrorDuringOpen() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = root.appendingPathComponent("unavailable")
+        try Data([0]).write(to: base)
+        let store = try NotesFileStore(url: root)
+        try store.saveSynchronously(text: "original", index: 0)
+        let model = NotesViewModel(recoveryBase: base)
+        defer { model.detachFileStore(); model.settleRecoveryForTermination() }
+        let gate = OpeningGate()
+        model.folderSession.snapshotReader = { store, count in
+            gate.pause()
+            return store.loadSnapshot(count: count)
+        }
+        let opening = Task { await model.attachFileStore(store) }
+        try await gate.waitUntilPaused()
+        model.updateText("early")
+        model.updateText("latest")
+        gate.resume()
+        await opening.value
+        try vexpectEqual(model.recoveryOffers, [RecoveryOffer(index: 0, text: "latest")], "lost in-memory draft")
+        try vexpect(model.hasMemoryDrafts, "the only copy is in memory")
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "original", "original protected")
+        model.folderSession.snapshotReader = { $0.loadSnapshot(count: $1) }
+        await model.attachFileStore(store)
+        guard let offer = model.recoveryOffers.first else { throw VerificationFailure("missing draft on retry") }
+        try FileManager.default.removeItem(at: base)
+        model.acceptRecovery(offer)
+        await model.flushPendingSaves()
+        model.settleRecoveryForTermination()
+        try vexpect(!model.hasMemoryDrafts, "confirmed write cleared warning")
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "latest", "accepted draft saved")
+    }
+
+    static func testRedirectedFolder() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let a = root.appendingPathComponent("a")
+        let b = root.appendingPathComponent("b")
+        let link = root.appendingPathComponent("alias")
+        for url in [a, b] { try fm.createDirectory(at: url, withIntermediateDirectories: false) }
+        try fm.createSymbolicLink(at: link, withDestinationURL: a)
+        let store = try NotesFileStore(url: link)
+        let base = root.appendingPathComponent("recovery")
+        let model = NotesViewModel(recoveryBase: base)
+        defer { model.detachFileStore() }
+        await model.attachFileStore(store)
+        model.updateText("private to A")
+        try fm.removeItem(at: link)
+        try fm.createSymbolicLink(at: link, withDestinationURL: b)
+        model.flushPendingSaveSynchronously()
+        model.settleRecoveryForTermination()
+        try vexpect(model.saveState(for: 0) != .saved, "redirected write was not confirmed")
+        store.ensureSlotFiles(count: 7)
+        try vexpectEqual(try fm.contentsOfDirectory(atPath: b.path), [], "redirected folder must stay untouched")
+        let recovery = RecoveryStore(baseDirectory: base, scopingTo: a.path)
+        try vexpectEqual(recovery.contents(ofSlotAt: 0), "private to A", "failed flush retains A's draft")
+        try vexpectEqual(store.loadSnapshot(count: 1), [.folderUnavailable], "stale handle cannot read B")
+        do {
+            try await store.save(text: "also A", index: 1)
+            throw VerificationFailure("stale handle accepted a write")
+        } catch NotesFileStoreError.folderMissing {}
+    }
+
+    static func testExternalRemoval(missing: Bool) async throws {
+        try await withVersions { model, store, recovery, session in
+            let url = store.fileURL(for: 0)
+            let original = model.slots[0].text
+            if missing { try FileManager.default.removeItem(at: url) }
+            else { try store.saveSynchronously(text: "", index: 0) }
+            await model.refreshFromDisk()
+            try vexpectEqual(model.saveState(for: 0), .conflict, "external loss must not look saved")
+            try vexpectEqual(model.slots[0].text, original, "editor kept last text")
+            let items = try await model.versions(index: 0, session: session)
+            try vexpectEqual(items.first?.text, original, "previous file archived")
+            model.settleRecoveryForTermination()
+            model.detachFileStore()
+            let next = NotesViewModel(recoveryBase: recovery.baseDirectory)
+            defer { next.detachFileStore() }
+            await next.attachFileStore(store)
+            guard let offer = next.recoveryOffers.first else { throw VerificationFailure("lost after restart") }
+            try vexpectEqual(offer.text, original, "original offered on restart")
+            next.acceptRecovery(offer)
+            await next.flushPendingSaves()
+            try vexpectEqual(try VerificationWorkspace.read(url), original, "restored original")
+        }
+    }
+
+    static func testChangeDuringOpen() async throws {
+        let root = try VerificationWorkspace.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotesFileStore(url: root)
+        try store.saveSynchronously(text: "first", index: 0)
+        let model = NotesViewModel(recoveryBase: root.appendingPathComponent("local"))
+        defer { model.detachFileStore() }
+        model.folderSession.slotFileCreator = { store, count in
+            store.ensureSlotFiles(count: count)
+            try? store.saveSynchronously(text: "external", index: 0)
+        }
+        await model.attachFileStore(store)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while model.slots[0].text != "external" && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try vexpectEqual(model.slots[0].text, "external", "the watch must reconcile without another file event")
+    }
+
+    static func testDeletionDuringSave() async throws {
+        try await withVersions { model, store, recovery, _ in
+            let url = store.fileURL(for: 0)
+            model.updateText("pending draft")
+            try FileManager.default.removeItem(at: url)
+            await model.flushPendingSaves()
+            try vexpect(model.conflicts[0]?.missing == true, "deletion detected on write")
+            try vexpect(!FileManager.default.fileExists(atPath: url.path), "no silent resurrection")
+            try vexpectEqual(recovery.contents(ofSlotAt: 0), "pending draft", "draft still safe")
+        }
+    }
+
+    static func testReturningFile() async throws {
+        try await withVersions { model, store, recovery, _ in
+            let original = model.slots[0].text
+            try FileManager.default.removeItem(at: store.fileURL(for: 0))
+            await model.refreshFromDisk()
+            guard let removal = model.conflicts[0] else { throw VerificationFailure("missing deletion choice") }
+            try store.saveSynchronously(text: original, index: 0)
+            let accepted = await model.keepFile(removal, index: 0)
+            try vexpect(!accepted && model.conflicts.isEmpty, "expired deletion rejected, identical content reconciled")
+            try vexpectEqual(model.slots[0].text, original, "returned note preserved")
+            try vexpect(recovery.drafts().isEmpty, "no obsolete recovery prompt")
+        }
+    }
+
+    static func testAcceptDeletion() async throws {
+        try await withVersions { model, store, recovery, session in
+            let url = store.fileURL(for: 0)
+            let original = model.slots[0].text
+            try FileManager.default.removeItem(at: url)
+            await model.refreshFromDisk()
+            guard let removal = model.conflicts[0] else { throw VerificationFailure("missing deletion choice") }
+            let accepted = await model.keepFile(removal, index: 0)
+            try vexpect(accepted && model.slots[0].text.isEmpty, "deletion accepted")
+            try vexpect(!FileManager.default.fileExists(atPath: url.path), "no file created by the choice")
+            try vexpect(recovery.drafts().isEmpty, "resolved draft retired")
+            let items = try await model.versions(index: 0, session: session)
+            try vexpectEqual(items.first?.text, original, "deletion reversible")
+        }
+    }
+
+    static func testCoalescedQueuedWrites() async throws {
+        try await withVersions { model, store, _, session in
+            let queue = FileWriteQueue.shared(for: store.folderURL)
+            let gate = OpeningGate()
+            let blocker = Task { try await queue.perform { gate.pause() } }
+            try await gate.waitUntilPaused()
+            for n in 1...8 {
+                model.updateText("revision \(n)")
+                model.select(index: 1)
+                model.select(index: 0)
+                await Task.yield()
+            }
+            gate.resume()
+            try await blocker.value
+            await model.flushPendingSaves()
+            let items = try await model.versions(index: 0, session: session)
+            try vexpectEqual(items.map(\.text), ["original 🗒️"], "only the original was replaced")
+            try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "revision 8", "last edit survives")
+        }
     }
 
     static func testVersionRestore() async throws {

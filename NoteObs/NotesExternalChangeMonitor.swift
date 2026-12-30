@@ -46,6 +46,9 @@ final class NotesExternalChangeMonitor: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, self.isStarted else { return }
             self.installSources()
+            // Reconcile edits between the opening snapshot and the last watch.
+            // Coalesce this read with any file events already waiting.
+            self.signalChange()
         }
     }
 

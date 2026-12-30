@@ -282,6 +282,15 @@ struct EditorUITests {
         try vexpectEqual(versions.first?.text, "local", "draft still recoverable")
         print("  ok    conflict choice updates editor and preserves draft")
 
+        try FileManager.default.removeItem(at: store.fileURL(for: 0))
+        try await wait("missing note detected by folder monitor") { model.conflicts[0]?.missing == true }
+        try vexpectEqual(editor.string, "external", "missing note stays in the editor")
+        try await compare(["external", ""], button: "conflict.keepLocal")
+        await model.flushPendingSaves()
+        try vexpectEqual(try VerificationWorkspace.read(store.fileURL(for: 0)), "external", "local choice restores file")
+        try vexpectEqual(model.saveState(for: 0), .saved, "restored note confirmed")
+        print("  ok    external deletion and restore from comparison")
+
         let url = root.appendingPathComponent("Выбор.zip")
         let archived = "Из архива 📚"
         try await NoteExport(texts: [archived, "skip", "", "", "", "", ""], conflicts: [:]).write(to: url)

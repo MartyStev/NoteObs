@@ -9,7 +9,9 @@ struct VersionNotice: View {
                 ? viewModel.selectedIndex : viewModel.conflicts.keys.min() {
             HStack {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Text("Заметка \(index + 1) изменена в другом редакторе")
+                Text(viewModel.conflicts[index]?.missing == true
+                     ? "Файл заметки \(index + 1) отсутствует"
+                     : "Заметка \(index + 1) изменена вне NoteObs")
                 Spacer()
                 Button("Сравнить") {
                     viewModel.select(index: index)
@@ -44,11 +46,11 @@ struct NoteVersionsView: View {
                     .font(.title2.bold())
                 Text("Запись этой заметки приостановлена. Можно скопировать нужный текст и продолжить правки в NoteObs. Вторая версия останется в истории после выбора.")
                     .foregroundStyle(.secondary)
-                comparison(title: "Файл в папке", text: conflict.disk)
+                comparison(title: conflict.missing ? "Файл отсутствует" : "Файл в папке", text: conflict.disk)
                 HStack {
                     Button("Решить позже", action: close).keyboardShortcut(.cancelAction)
                     Spacer()
-                    Button("Оставить файл") {
+                    Button(conflict.missing ? "Принять удаление" : "Оставить файл") {
                         busy = true
                         Task {
                             if await model.keepFile(conflict, index: index) {
@@ -64,6 +66,7 @@ struct NoteVersionsView: View {
                     Button("Оставить мою версию") {
                         if model.keepLocal(conflict, index: index) { close() }
                     }
+                    .controlIdentifier("conflict.keepLocal")
                 }
                 .disabled(busy)
             } else {

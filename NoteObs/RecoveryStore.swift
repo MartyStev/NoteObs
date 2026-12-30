@@ -19,6 +19,21 @@ struct RecoveryStore: Sendable {
     /// differently. Those directories are still read, so an upgrade cannot hide a pending write.
     let legacyDirectories: [URL]
 
+    // Shared only by the scopes of this editor. An inaccessible local directory
+    // must not erase the user's only copy when opening or switching folders.
+    private var memory = OSAllocatedUnfairLock(initialState: [URL: String]())
+    var onMemoryChange: (@MainActor @Sendable () -> Void)?
+    var hasMemoryDrafts: Bool { memory.withLock { !$0.isEmpty } }
+
+    private func remember(_ text: String?, at url: URL) {
+        let changed = memory.withLock { drafts in
+            let wasEmpty = drafts.isEmpty
+            drafts[url] = text
+            return wasEmpty != drafts.isEmpty
+        }
+        if changed, let onMemoryChange { Task { @MainActor in onMemoryChange() } }
+    }
+
     /// One queue for every scope: two views of the same folder must agree on the order a mirror
     /// was written and then discarded, which separate per-scope queues cannot promise.
     private static let ioQueue = DispatchQueue(label: "NoteObs.RecoveryStore", qos: .utility)
@@ -135,7 +150,14 @@ struct RecoveryStore: Sendable {
 
     /// Narrows this store to the mirrors owed to one notes folder.
     func scoped(to folderPath: String) -> RecoveryStore {
-        RecoveryStore(baseDirectory: baseDirectory, scopingTo: folderPath)
+        scoped(to: NotesFolderIdentity(path: folderPath))
+    }
+
+    func scoped(to identity: NotesFolderIdentity) -> RecoveryStore {
+        var next = RecoveryStore(baseDirectory: baseDirectory, identity: identity)
+        next.memory = memory
+        next.onMemoryChange = onMemoryChange
+        return next
     }
 
     private static func scopeDirectory(base: URL, key: String) -> URL {
@@ -176,7 +198,7 @@ struct RecoveryStore: Sendable {
         Self.queued.withLock { pending in
             if !previous.isEmpty {
                 pending[url] = nil
-                Self.ioQueue.async { Self.write(text, to: url, replacing: previous) }
+                Self.ioQueue.async { write(text, to: url, replacing: previous) }
                 return
             }
             if pending[url] != nil {
@@ -190,12 +212,12 @@ struct RecoveryStore: Sendable {
                     guard items[url]?.id == id else { return nil }
                     return items.removeValue(forKey: url)?.text
                 }
-                if let latest { Self.write(latest, to: url, replacing: []) }
+                if let latest { write(latest, to: url, replacing: []) }
             }
         }
     }
 
-    private static func write(_ text: String, to url: URL, replacing previous: [URL]) {
+    private func write(_ text: String, to url: URL, replacing previous: [URL]) {
         do {
             do {
                 try text.write(to: url, atomically: true, encoding: .utf8)
@@ -205,10 +227,14 @@ struct RecoveryStore: Sendable {
                 )
                 try text.write(to: url, atomically: true, encoding: .utf8)
             }
+            remember(nil, at: url)
             for old in previous where old != url {
+                remember(nil, at: old)
                 try? FileManager.default.removeItem(at: old)
             }
         } catch {
+            remember(text, at: url)
+            for old in previous where old != url { remember(nil, at: old) }
             RecoveryStore.log.error("Cannot mirror \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
     }
@@ -222,7 +248,10 @@ struct RecoveryStore: Sendable {
         Self.queued.withLock { pending in
             for url in files { pending[url] = nil }
             Self.ioQueue.async {
-                for url in files { try? FileManager.default.removeItem(at: url) }
+                for url in files {
+                    remember(nil, at: url)
+                    try? FileManager.default.removeItem(at: url)
+                }
             }
         }
     }
@@ -232,19 +261,27 @@ struct RecoveryStore: Sendable {
     func drafts() -> [Int: [Draft]] {
         Self.ioQueue.sync {
             var result: [Int: [Draft]] = [:]
+            let failed = memory.withLock { $0 }
             for directory in [directoryURL] + legacyDirectories {
-                guard let files = try? FileManager.default.contentsOfDirectory(
+                let files = (try? FileManager.default.contentsOfDirectory(
                     at: directory, includingPropertiesForKeys: [.isRegularFileKey]
-                ) else { continue }
-                for url in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                )) ?? []
+                let local = failed.keys.filter { $0.deletingLastPathComponent().path == directory.path }
+                for url in Set(files).union(local).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
                     guard url.pathExtension == "md" else { continue }
                     let name = url.deletingPathExtension().lastPathComponent
                     let parts = name.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
                     guard let slot = parts.first, slot.hasPrefix("slot"),
                           let number = Int(slot.dropFirst(4)), number > 0, slot == "slot\(number)",
-                          parts.count == 1 || UUID(uuidString: String(parts[1])) != nil,
-                          (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
-                          let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+                          parts.count == 1 || UUID(uuidString: String(parts[1])) != nil else { continue }
+                    let text: String
+                    if let latest = failed[url] {
+                        text = latest
+                    } else {
+                        guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+                              let stored = try? String(contentsOf: url, encoding: .utf8) else { continue }
+                        text = stored
+                    }
                     result[number - 1, default: []].append(Draft(url: url, text: text))
                 }
             }

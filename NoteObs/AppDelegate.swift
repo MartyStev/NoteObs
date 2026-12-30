@@ -688,6 +688,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         isResizingFromWindow = false
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        container.viewModel.settleRecoveryForTermination()
+        guard container.viewModel.hasMemoryDrafts else { return .terminateNow }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Есть черновики только в памяти"
+        alert.informativeText = "Не удалось записать локальные копии. При выходе несохранённый текст может потеряться. Проверьте свободное место и права доступа."
+        alert.addButton(withTitle: "Остаться")
+        alert.addButton(withTitle: "Выйти")
+        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         GlobalShortcut.shared.stop()
         // Mirrors land first: the write below is the one that can stall on an unreachable folder,

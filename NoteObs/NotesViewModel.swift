@@ -42,6 +42,7 @@ final class NotesViewModel: ObservableObject {
     @Published private(set) var versionSession: UUID?
     @Published private(set) var historyRevision: [Int: Int] = [:]
     @Published private(set) var historyFailures: Set<Int> = []
+    @Published private(set) var hasMemoryDrafts = false
 
     /// Unwritten text a previous session left behind, waiting for the user to accept or drop it.
     @Published private(set) var recoveryOffers: [RecoveryOffer] = []
@@ -104,6 +105,10 @@ final class NotesViewModel: ObservableObject {
         self.syncedTexts = Array(repeating: "", count: colors.count)
         self.slotChanges = Array(repeating: 0, count: colors.count)
         self.recovery = RecoveryStore(baseDirectory: recoveryBase)
+        recovery.onMemoryChange = { [weak self] in
+            guard let self else { return }
+            self.hasMemoryDrafts = self.recovery.hasMemoryDrafts
+        }
         folderSession.onLateAnswer = { [weak self] key in
             guard let self, self.isFolderStalled, self.attachedPath == key else { return }
             self.folderAnsweredHandler?()
@@ -318,7 +323,7 @@ final class NotesViewModel: ObservableObject {
         }
         historyFailures.remove(index)
         guard slotChanges[index] == change,
-              let snapshot = await refreshSnapshot(), snapshot[index].text != nil,
+              let snapshot = await refreshSnapshot(), conflict.matches(snapshot[index]),
               self.saves === saves, conflicts[index]?.id == conflict.id,
               slotChanges[index] == change else { return false }
         slots[index].text = conflict.disk
@@ -361,7 +366,7 @@ final class NotesViewModel: ObservableObject {
             for index in slots.indices { slots[index].text = "" }
             syncedTexts = Array(repeating: "", count: slots.count)
             contentFolderKey = nil
-            recovery = RecoveryStore(baseDirectory: recovery.baseDirectory, identity: store.identity)
+            recovery = recovery.scoped(to: store.identity)
         }
         let token = UUID()
         fileStoreToken = token
@@ -390,6 +395,11 @@ final class NotesViewModel: ObservableObject {
             folderStalledHandler?()
             return
         }
+        if diskTexts.contains(.folderUnavailable) {
+            suspendFileStore()
+            fileErrorHandler?()
+            return
+        }
         let unreadable = diskTexts.indices.filter { diskTexts[$0] == .unreadable }
         guard unreadable.isEmpty else {
             // A file that exists but will not read is not an empty note. Opening the folder anyway
@@ -405,6 +415,7 @@ final class NotesViewModel: ObservableObject {
         // All suspension points are behind us. Until now typing could only write a mirror.
         // Freeze the files we are about to offer so subsequent edits have their own destination.
         let draftsBySlot = recovery.drafts()
+        hasMemoryDrafts = recovery.hasMemoryDrafts
         recovery.beginNewSession()
         enableWrites(to: store)
         contentFolderKey = folderKey
@@ -428,16 +439,20 @@ final class NotesViewModel: ObservableObject {
             // Resuming only pushes what the folder was never given. A note that was written and not
             // touched since is clean: if the disk differs now, someone else changed it, and that wins.
             let owedOnResume = resuming && (localText != confirmedTexts[index] || priorConflicts[index] != nil)
-            if resuming, let diskText, diskText != confirmedTexts[index] {
+            if resuming, diskText != confirmedTexts[index], !confirmedTexts[index].isEmpty {
                 archiveObserved(confirmedTexts[index], index: index)
+            }
+            if resuming, !owedOnResume, !localText.isEmpty, !diskHasNote, unresolved.isEmpty {
+                protectExternalRemoval(index: index, missing: diskText == nil)
+                continue
             }
             // A note the user emptied is owed too: requiring text here would bring the old content back.
             if localText != diskText, unresolved.allSatisfy({ $0.text == localText }),
                owedOnResume || (typedBeforeRead && !localText.isEmpty) {
                 // Written through the folder's write queue like any other save: a write parked by
                 // the provider must not freeze the app, and must not be overtaken by an older one.
-                if owedOnResume, let diskText, diskText != confirmedTexts[index] || priorConflicts[index] != nil {
-                    conflicts[index] = NoteConflict(disk: diskText)
+                if owedOnResume, priorConflicts[index] != nil || (diskText != nil && diskText != confirmedTexts[index]) {
+                    conflicts[index] = NoteConflict(disk: diskText ?? "", missing: diskText == nil)
                 } else {
                     syncedTexts[index] = diskText ?? ""
                 }
@@ -549,6 +564,11 @@ final class NotesViewModel: ObservableObject {
             folderStalledHandler?()
             return nil
         }
+        if texts.contains(.folderUnavailable) {
+            suspendFileStore()
+            fileErrorHandler?()
+            return nil
+        }
         let unreadable = texts.indices.filter { texts[$0] == .unreadable }
         guard unreadable.isEmpty else {
             // A note went unreadable under an open folder. The next save to it would replace whatever
@@ -571,17 +591,34 @@ final class NotesViewModel: ObservableObject {
     func settleRecoveryForTermination() {
         cursors.persist()
         recovery.settle()
+        hasMemoryDrafts = recovery.hasMemoryDrafts
+    }
+
+    /// Keep a durable recovery offer as well as a history entry. An external
+    /// deletion can be a temporary sync gap, so never recreate the file here.
+    private func protectExternalRemoval(index: Int, missing: Bool) {
+        conflicts[index] = NoteConflict(disk: "", missing: missing)
+        recovery.mirror(text: slots[index].text, index: index)
+        slotChanges[index] += 1
     }
 
     private func applyDiskSnapshot(_ reads: [SlotRead], to indices: Set<Int>) {
         var changed = false
         for index in slots.indices where indices.contains(index) {
-            // Missing and unreadable files are left alone: neither is evidence the note changed.
-            guard let diskText = reads[index].text else { continue }
+            let read = reads[index]
+            guard read != .unreadable else { continue }
+            let diskText = read.text ?? ""
             if let conflict = conflicts[index] {
-                if !conflict.disk.utf8.elementsEqual(diskText.utf8) {
+                if !conflict.matches(read) {
                     archiveObserved(conflict.disk, index: index)
-                    conflicts[index] = NoteConflict(disk: diskText)
+                    if let text = read.text, text.utf8.elementsEqual(slots[index].text.utf8) {
+                        syncedTexts[index] = text
+                        conflicts[index] = nil
+                        recovery.discard(index: index)
+                    } else {
+                        conflicts[index] = NoteConflict(disk: diskText, missing: read == .missing)
+                    }
+                    slotChanges[index] += 1
                 }
                 continue
             }
@@ -590,10 +627,11 @@ final class NotesViewModel: ObservableObject {
             if diskText.utf8.elementsEqual(syncedTexts[index].utf8) { continue }
             // Unsaved local typing is authoritative; the disk copy is behind, not ahead.
             if slots[index].text != syncedTexts[index] { continue }
-            // Never blank a note over a transient or half-synced read.
-            if diskText.isEmpty, !syncedTexts[index].isEmpty { continue }
-
             archiveObserved(syncedTexts[index], index: index)
+            if diskText.isEmpty {
+                protectExternalRemoval(index: index, missing: read == .missing)
+                continue
+            }
             syncedTexts[index] = diskText
             slots[index].text = diskText
             changed = true
